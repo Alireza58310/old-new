@@ -207,20 +207,27 @@ function extractSubLink(html, baseUrl) {
 // (بعضی پنل‌ها مثل Marzban/PasarGuard یا پنل‌های سفارشی، بسته به User-Agent یا صفحه‌ی داشبورد می‌دن یا خروجی کانفیگ)
 async function fetchWithUAFallback(url, st) {
 	let lines = [];
-	try {
-		lines = parseSub(await fetchText(url, st));
-	} catch (e) {}
-	if (lines.length) return lines;
-	for (const ua of FALLBACK_UAS) {
-		if (ua === st.ua) continue;
+	const attempts = [];
+	const tryUa = async (ua) => {
 		try {
-			lines = parseSub(await fetchText(url, { ...st, ua }));
+			const text = await fetchText(url, { ...st, ua });
+			const ls = parseSub(text);
+			attempts.push({ ua, ok: true, found: ls.length, bytes: text.length });
+			return ls;
 		} catch (e) {
-			continue;
+			attempts.push({ ua, ok: false, error: e.name === "AbortError" ? "تایم‌اوت" : e.message });
+			return [];
 		}
-		if (lines.length) break;
+	};
+	lines = await tryUa(st.ua);
+	if (!lines.length) {
+		for (const ua of FALLBACK_UAS) {
+			if (ua === st.ua) continue;
+			lines = await tryUa(ua);
+			if (lines.length) break;
+		}
 	}
-	return lines;
+	return { lines, attempts };
 }
 
 // کانفیگ‌های یک منبع را برمی‌گرداند؛ برای نوع «سایت» اول لینک ساب واقعی را از صفحه پیدا می‌کند
@@ -232,14 +239,26 @@ async function fetchSourceLines(s, st) {
 		});
 		const subUrl = extractSubLink(html, s.url);
 		if (!subUrl) throw new Error("لینک ساب در صفحه پیدا نشد");
-		let lines = await fetchWithUAFallback(subUrl, st);
+		let r = await fetchWithUAFallback(subUrl, st);
 		// اگر لینک پیدا‌شده خودِ همین صفحه بود و جواب نداد، به‌عنوان آخرین تلاش دوباره‌ی مستقیم آدرس اصلی را هم امتحان کن
-		if (!lines.length && subUrl !== s.url) lines = await fetchWithUAFallback(s.url, st);
-		if (!lines.length) throw new Error("لینک ساب در صفحه پیدا شد اما کانفیگی برنگشت");
-		return { lines, resolved: subUrl };
+		if (!r.lines.length && subUrl !== s.url) {
+			const r2 = await fetchWithUAFallback(s.url, st);
+			r = { lines: r2.lines, attempts: r.attempts.concat(r2.attempts) };
+		}
+		if (!r.lines.length) {
+			const err = new Error("لینک ساب در صفحه پیدا شد اما کانفیگی برنگشت");
+			err.attempts = r.attempts;
+			throw err;
+		}
+		return { lines: r.lines, resolved: subUrl };
 	}
-	const lines = await fetchWithUAFallback(s.url, st);
-	return { lines, resolved: null };
+	const r = await fetchWithUAFallback(s.url, st);
+	if (!r.lines.length) {
+		const err = new Error("کانفیگی پیدا نشد");
+		err.attempts = r.attempts;
+		throw err;
+	}
+	return { lines: r.lines, resolved: null };
 }
 
 async function serveMerged(env, path, g) {
@@ -461,10 +480,13 @@ async function handleApi(request, env, url, path) {
 		if (!/^https?:\/\//i.test(u)) return jsonResponse({ ok: false, error: "آدرس نامعتبر" });
 		try {
 			const { lines, resolved } = await fetchSourceLines({ url: u, kind }, await getSettings(env));
-			if (!lines.length) return jsonResponse({ ok: false, error: "کانفیگی پیدا نشد" });
 			return jsonResponse({ ok: true, count: lines.length, resolved });
 		} catch (e) {
-			return jsonResponse({ ok: false, error: e.name === "AbortError" ? "تایم‌اوت" : e.message });
+			const detail = (e.attempts || []).map((a) => {
+				const short = a.ua.length > 24 ? a.ua.slice(0, 24) + "…" : a.ua;
+				return a.ok ? short + ": " + a.found + " خط, " + a.bytes + " بایت" : short + ": " + a.error;
+			});
+			return jsonResponse({ ok: false, error: e.name === "AbortError" ? "تایم‌اوت" : e.message, detail });
 		}
 	}
 
@@ -1142,8 +1164,11 @@ function getAdminHTML(origin) {
 	}
 	function resolvedLineHtml(id) {
 		const r = testRes[id];
-		if (!r || !r.ok || !r.resolved) return '';
-		return '<div class="resolved-line" title="' + esc(r.resolved) + '">🔗 ساب فعلی: ' + esc(r.resolved) + '</div>';
+		if (!r) return '';
+		let out = '';
+		if (r.ok && r.resolved) out += '<div class="resolved-line" title="' + esc(r.resolved) + '">🔗 ساب فعلی: ' + esc(r.resolved) + '</div>';
+		if (!r.ok && r.detail && r.detail.length) out += '<div class="resolved-line">جزئیات: ' + r.detail.map(esc).join(' | ') + '</div>';
+		return out;
 	}
 	function renderRows() {
 		const box = $('src-rows');
