@@ -128,11 +128,24 @@ function cleanSources(arr) {
 }
 
 // ---------- دانلود و ادغام ----------
+// هدرهای شبیه مرورگر واقعی؛ بعضی پنل‌ها/فایروال‌ها درخواست‌های «لخت» (فقط User-Agent) رو ربات تشخیص می‌دن و بلاک می‌کنن
+function browserLikeHeaders(url, ua) {
+	let referer = url;
+	try {
+		referer = new URL(url).origin + "/";
+	} catch (e) {}
+	return {
+		"User-Agent": ua,
+		Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+		"Accept-Language": "en-US,en;q=0.9,fa;q=0.8",
+		Referer: referer,
+	};
+}
 async function fetchText(url, st) {
 	const ctrl = new AbortController();
 	const t = setTimeout(() => ctrl.abort(), (st.timeout || 10) * 1000);
 	try {
-		const r = await fetch(url, { headers: { "User-Agent": st.ua, Accept: "*/*" }, signal: ctrl.signal, redirect: "follow" });
+		const r = await fetch(url, { headers: browserLikeHeaders(url, st.ua), signal: ctrl.signal, redirect: "follow" });
 		if (!r.ok) throw new Error("HTTP " + r.status);
 		return await r.text();
 	} finally {
@@ -262,7 +275,7 @@ async function fetchWithUAFallback(url, st) {
 // کانفیگ‌های یک منبع را برمی‌گرداند؛ برای نوع «سایت» اول لینک ساب واقعی را از صفحه پیدا می‌کند
 async function fetchSourceLines(s, st) {
 	if (s.kind === "site") {
-		const html = await fetch(s.url, { headers: { "User-Agent": SITE_UA, Accept: "text/html,*/*" }, redirect: "follow" }).then((r) => {
+		const html = await fetch(s.url, { headers: browserLikeHeaders(s.url, SITE_UA), redirect: "follow" }).then((r) => {
 			if (!r.ok) throw new Error("HTTP " + r.status);
 			return r.text();
 		});
@@ -723,6 +736,9 @@ const CSS = String.raw`
 	.switch-thumb { position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #c7cbe0; transition: .2s; }
 	.switch-track input:checked ~ .switch-thumb { transform: translateX(18px); background: var(--accent); box-shadow: 0 0 8px var(--accent-glow); }
 	.resolved-line { direction: ltr; font-family: monospace; font-size: .72rem; color: var(--muted); text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	.detail-box { direction: ltr; font-family: monospace; font-size: .7rem; color: var(--muted); max-height: 110px; overflow-y: auto; white-space: normal; word-break: break-all; background: rgba(0,0,0,.2); border-radius: 8px; padding: 6px 8px; margin-top: 4px; display: none; }
+	.detail-box.show { display: block; }
+	.detail-toggle { font-size: .72rem; }
 	.src-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 	.badge { font-size: .75rem; color: var(--muted); }
 	.hint { color: var(--muted); font-size: .78rem; line-height: 1.8; margin-top: 12px; }
@@ -1191,12 +1207,17 @@ function getAdminHTML(origin) {
 		if (r.pending) return '⏳ ...';
 		return r.ok ? '✅ ' + r.count + ' کانفیگ' : '❌ ' + esc(r.error || 'خطا');
 	}
-	function resolvedLineHtml(id) {
-		const r = testRes[id];
+	function resolvedLineHtml(s) {
+		const r = testRes[s.id];
 		if (!r) return '';
 		let out = '';
 		if (r.ok && r.resolved) out += '<div class="resolved-line" title="' + esc(r.resolved) + '">🔗 ساب فعلی: ' + esc(r.resolved) + '</div>';
-		if (!r.ok && r.detail && r.detail.length) out += '<div class="resolved-line">جزئیات: ' + r.detail.map(esc).join(' | ') + '</div>';
+		if (!r.ok && r.detail && r.detail.length) {
+			const open = !!r.detailOpen;
+			out +=
+				'<button type="button" class="icon-btn detail-toggle" data-id="' + esc(s.id) + '">ℹ️ جزئیات خطا ' + (open ? '▲' : '▼') + '</button>' +
+				'<div class="detail-box' + (open ? ' show' : '') + '">' + r.detail.map(esc).join('<br>') + '</div>';
+		}
 		return out;
 	}
 	function renderRows() {
@@ -1228,7 +1249,7 @@ function getAdminHTML(origin) {
 					'<span style="flex:1"></span>' +
 					'<button class="icon-btn danger del" title="حذف">🗑️</button>' +
 				'</div>' +
-				resolvedLineHtml(s.id);
+				resolvedLineHtml(s);
 			row.querySelector('.src-name').addEventListener('input', (e) => { s.name = e.target.value; });
 			row.querySelector('.src-url').addEventListener('input', (e) => { s.url = e.target.value.trim(); });
 			row.querySelector('.src-on').addEventListener('change', (e) => { s.on = e.target.checked; row.classList.toggle('off', !s.on); });
@@ -1242,6 +1263,11 @@ function getAdminHTML(origin) {
 			row.querySelector('.down').addEventListener('click', () => moveSrc(i, i + 1));
 			row.querySelector('.del').addEventListener('click', () => { curSources.splice(i, 1); renderRows(); });
 			row.querySelector('.test').addEventListener('click', () => testSrc(s));
+			const dtBtn = row.querySelector('.detail-toggle');
+			if (dtBtn) dtBtn.addEventListener('click', () => {
+				const r = testRes[s.id];
+				if (r) { r.detailOpen = !r.detailOpen; renderRows(); }
+			});
 			box.appendChild(row);
 		});
 	}
