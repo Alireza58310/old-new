@@ -176,7 +176,7 @@ function extractSubLink(html, baseUrl) {
 	let cands = [];
 	while ((m = urlRe.exec(html))) {
 		const u = dec(m[0]).replace(/[),.;]+$/, "");
-		if (u !== baseUrl && !ASSET_EXT.test(u)) cands.push({ url: u, idx: m.index });
+		if (!ASSET_EXT.test(u)) cands.push({ url: u, idx: m.index, self: u === baseUrl });
 	}
 	if (!cands.length) return null;
 	let base = null;
@@ -196,10 +196,31 @@ function extractSubLink(html, baseUrl) {
 			const nearest = Math.min(...labelIdx.map((li) => Math.abs(li - c.idx)));
 			if (nearest < 500) score += (500 - nearest) / 100;
 		}
+		if (c.self) score += 1; // بعضی پنل‌ها همون آدرس صفحه رو به‌عنوان لینک اشتراک نشون می‌دن (تشخیص بر اساس User-Agent)
 		c.score = score;
 	}
 	cands.sort((a, b) => b.score - a.score);
 	return cands[0].score > 0 ? cands[0].url : null;
+}
+
+// یک آدرس را با UA تنظیمات و در صورت نتیجه‌ی خالی، با چند UA شناخته‌شده‌ی دیگر امتحان می‌کند
+// (بعضی پنل‌ها مثل Marzban/PasarGuard یا پنل‌های سفارشی، بسته به User-Agent یا صفحه‌ی داشبورد می‌دن یا خروجی کانفیگ)
+async function fetchWithUAFallback(url, st) {
+	let lines = [];
+	try {
+		lines = parseSub(await fetchText(url, st));
+	} catch (e) {}
+	if (lines.length) return lines;
+	for (const ua of FALLBACK_UAS) {
+		if (ua === st.ua) continue;
+		try {
+			lines = parseSub(await fetchText(url, { ...st, ua }));
+		} catch (e) {
+			continue;
+		}
+		if (lines.length) break;
+	}
+	return lines;
 }
 
 // کانفیگ‌های یک منبع را برمی‌گرداند؛ برای نوع «سایت» اول لینک ساب واقعی را از صفحه پیدا می‌کند
@@ -211,24 +232,13 @@ async function fetchSourceLines(s, st) {
 		});
 		const subUrl = extractSubLink(html, s.url);
 		if (!subUrl) throw new Error("لینک ساب در صفحه پیدا نشد");
-		const lines = parseSub(await fetchText(subUrl, st));
-		if (!lines.length) throw new Error("ساب پیدا شد اما کانفیگی نداشت");
+		let lines = await fetchWithUAFallback(subUrl, st);
+		// اگر لینک پیدا‌شده خودِ همین صفحه بود و جواب نداد، به‌عنوان آخرین تلاش دوباره‌ی مستقیم آدرس اصلی را هم امتحان کن
+		if (!lines.length && subUrl !== s.url) lines = await fetchWithUAFallback(s.url, st);
+		if (!lines.length) throw new Error("لینک ساب در صفحه پیدا شد اما کانفیگی برنگشت");
 		return { lines, resolved: subUrl };
 	}
-	let lines = parseSub(await fetchText(s.url, st));
-	if (!lines.length) {
-		// بعضی پنل‌ها (Marzban/PasarGuard و مشابه) بسته به User-Agent، یا صفحه‌ی داشبورد می‌دن یا خروجی کانفیگ؛
-		// اگر با UA تنظیمات چیزی پیدا نشد، چندتا UA شناخته‌شده‌ی دیگر را هم امتحان می‌کنیم
-		for (const ua of FALLBACK_UAS) {
-			if (ua === st.ua) continue;
-			try {
-				lines = parseSub(await fetchText(s.url, { ...st, ua }));
-			} catch (e) {
-				continue;
-			}
-			if (lines.length) break;
-		}
-	}
+	const lines = await fetchWithUAFallback(s.url, st);
 	return { lines, resolved: null };
 }
 
