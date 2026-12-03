@@ -140,7 +140,9 @@ async function fetchText(url, st) {
 	}
 }
 // ورودی: متن base64 یا متن ساده → آرایه‌ی خطوط کانفیگ (vless://, vmess://, ...)
-function parseSub(text) {
+const CONFIG_SCHEME_RE = /(?:vless|vmess|trojan|hysteria2?|hy2|tuic|ssr?|socks5?|wireguard):\/\//i;
+// برای صفحاتی که کانفیگ‌ها را به‌صورت متن ساده یا Base64 خط‌به‌خط می‌دهند
+function parseSubLines(text) {
 	const split = (s) => s.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 	const t = (text || "").trim();
 	if (!t) return [];
@@ -153,6 +155,33 @@ function parseSub(text) {
 		}
 	}
 	return lines.filter((l) => SCHEME.test(l));
+}
+// برای صفحاتی که کانفیگ‌ها وسط HTML/JSON/جاوااسکریپت صفحه (مثلاً داده‌ی هیدریشن یک پنل سفارشی) قایم شده‌اند؛
+// هرجای متن که با یکی از اسکیم‌های شناخته‌شده شروع بشه رو پیدا می‌کند، صرف‌نظر از اینکه خط مستقلی باشه یا نه
+function deepScanConfigs(text) {
+	let t = text || "";
+	// آن‌اسکیپ کردن اسکیپ‌های رایج JSON/جاوااسکریپت (مثلاً \u0026 به‌جای &، \/ به‌جای /)
+	t = t
+		.replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+		.replace(/\\\//g, "/")
+		.replace(/\\"/g, '"')
+		.replace(/&amp;/g, "&");
+	const re = /(vless|vmess|trojan|hysteria2?|hy2|tuic|ssr?|socks5?|wireguard):\/\/[^\s"'<>\\)\]},]+/gi;
+	const seen = new Set();
+	const out = [];
+	let m;
+	while ((m = re.exec(t))) {
+		let u = m[0].replace(/[),.;]+$/, "");
+		if (u.length < 15 || seen.has(u)) continue;
+		seen.add(u);
+		out.push(u);
+	}
+	return out;
+}
+function parseSub(text) {
+	let lines = parseSubLines(text);
+	if (!lines.length) lines = deepScanConfigs(text);
+	return lines;
 }
 
 // یک آدرس سایت (نه ساب) را می‌گیرد و لینک «Subscription link» داخلش را پیدا می‌کند
