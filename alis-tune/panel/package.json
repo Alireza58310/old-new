@@ -1,0 +1,36 @@
+{
+  "name": "alireza-tune",
+  "version": "3.21.1",
+  "description": "ALIREZA TUNE v3.21 - Multi-user Cloudflare Workers & Pages Proxy Control Center with D1 Database & Advanced Obfuscation",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "build": "node scripts/build.js",
+    "obfuscate": "node scripts/build.js --obfuscate",
+    "test": "node scripts/test-worker.js",
+    "test:settings": "node scripts/verify-user-settings.mjs",
+    "sources:check": "node scripts/check-sources.mjs",
+    "deploy:worker": "wrangler deploy",
+    "deploy:pages": "npm run build && wrangler pages deploy dist --project-name alireza-tune --branch main"
+  },
+  "keywords": [
+    "alireza-tune",
+    "cloudflare-workers",
+    "cloudflare-pages",
+    "cloudflare-d1",
+    "vless",
+    "trojan",
+    "xhttp",
+    "ech"
+  ],
+  "author": "ALIREZA TUNE",
+  "license": "GPL-3.0-or-later",
+  "devDependencies": {
+    "acorn": "^8.14.0",
+    "terser": "^5.36.0",
+    "wrangler": "^4.45.0"
+  },
+  "engines": {
+    "node": ">=18.18"
+  }
+}

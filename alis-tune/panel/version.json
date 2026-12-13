@@ -1,0 +1,11 @@
+{
+  "version": "3.21.1",
+  "build": "2026-12-10.1",
+  "publishedAt": "2026-12-10T00:00:00.000Z",
+  "bundle": "https://raw.githubusercontent.com/Alireza58310/old-new/main/alis-tune/panel/_worker.js",
+  "repo": "https://github.com/Alireza58310/old-new/tree/main/alis-tune",
+  "notes": [
+    "نسخهٔ شخصی‌سازی‌شدهٔ ALIREZA TUNE بر پایهٔ Milizeroooo v3.21.1",
+    "باندل تک‌فایلی _worker.js برای استقرار مستقیم یا با ALIREZA TUNE Deployer"
+  ]
+}
