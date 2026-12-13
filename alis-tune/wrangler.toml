@@ -1,0 +1,13 @@
+name = "alireza-tune-deployer"
+main = "src/index.js"
+compatibility_date = "2024-11-06"
+workers_dev = true
+
+# این ابزار بدون دیتابیس کار می‌کند: توکن کلادفلر فقط در مرورگر کاربر
+# (sessionStorage) می‌ماند و تاریخچهٔ استقرارها در همان مرورگر ذخیره می‌شود.
+# اگر می‌خواهی تاریخچهٔ سراسری داشته باشی، این بخش را فعال کن:
+#
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "alireza-tune-deployer"
+# database_id = "<your-d1-id>"

@@ -1,0 +1,21 @@
+{
+  "name": "alireza-tune-deployer",
+  "version": "1.1.0",
+  "private": true,
+  "description": "استقراردهندهٔ پنل و ورکر روی Cloudflare Workers و Pages، بدون خطای 1101",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "check": "node --check src/index.js && node --check src/cf.js && node --check src/zip.js && node --check src/detect.js && node --check src/ui.js && node --check src/obfuscate.js && node --check src/bpb.js",
+    "test": "node test/smoke.mjs",
+    "panel:build": "npm --prefix panel install && npm --prefix panel run build",
+    "panel:test": "npm --prefix panel test"
+  },
+  "devDependencies": {
+    "wrangler": "^4.45.0"
+  },
+  "engines": {
+    "node": ">=18.18"
+  }
+}
