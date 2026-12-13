@@ -20,7 +20,10 @@ old-new/
     ├── README.md
     ├── package.json  wrangler.toml  .gitignore
     ├── src/              ← استقراردهنده
-    ├── test/smoke.mjs    ← تست دودی استقراردهنده (npm test)
+    ├── bootstrap/worker.js ← ورکر تک‌فایل راه‌انداز (نصب خودِ استقراردهنده)
+    ├── dist/             ← باندل‌ها: deployer.* و control-center.* (js + json با هش)
+    ├── scripts/bundle-deployer.mjs
+    ├── test/             ← تست‌ها (npm test)
     └── panel/            ← پنل ALIREZA TUNE (+ _worker.js آمادهٔ استقرار)
 ```
 
@@ -100,6 +103,49 @@ npx wrangler deploy
 
 ورکر هیچ متغیری از محیط نمی‌خواند و هیچ کلیدی روی سرور نگه نمی‌دارد؛ همین باعث می‌شود
 هر تعداد نفر بتواند از یک استقرار استفاده کند.
+
+## ورکر راه‌انداز (Bootstrap) — نصب خودکار کنترل سنتر
+
+`bootstrap/worker.js` یک **ورکر تک‌فایل** است. با یک کلیک (یا یک درخواست API) **کنترل سنتر** را (همان پنل اصلی `panel/`) روی حساب کلادفلر تو نصب می‌کند و هرچه لازم دارد خودش می‌سازد و وصل می‌کند:
+
+- نام ورکر **تصادفی** (مثل `studio-k3x9qa`) یا نام دلخواه
+- دیتابیس **D1** (بایندینگ `DB`) و فضای **KV** (بایندینگ `KV`)؛ اگر از قبل با همان نام باشند دوباره استفاده می‌شوند
+- متغیر `BRAND`، کرون ۱۵ دقیقه‌ای، فعال‌سازی workers.dev
+- خواندن مسیر رندوم پنل (`panel-…`) از D1 و نمایش **آدرس کامل پنل**
+- اختیاری: نصب **استقراردهنده** با نام تصادفی (برای مستقر کردن پروژه‌های دیگر)
+
+**مراحل:**
+1. همهٔ فایل‌های این پوشه را در `Alireza58310/old-new` مسیر `alis-tune/` بریز (به‌خصوص `dist/`).
+2. محتوای `bootstrap/worker.js` را یک‌بار در داشبورد کلادفلر دپلوی کن (Workers & Pages → Create → Worker → Edit code → Paste → Deploy).
+3. آدرس ورکر را باز کن، توکن را بده، «دریافت حساب‌ها» و بعد «نصب کنترل سنتر» را بزن.
+4. آدرس پنل را ذخیره کن و از آن به بعد همه‌چیز را از خود پنل مدیریت کن.
+
+**همین کار با API** (دکمهٔ «کپی دستور API» همین دستور را با نام تصادفی می‌دهد):
+
+```bash
+curl -X POST 'https://<bootstrap>.workers.dev/api/control-center' \
+  -H "Authorization: Bearer $CF_API_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"random":true,"withDeployer":true}'
+```
+
+فیلدهای اختیاری بدنه: `accountId` (اگر توکن فقط یک حساب دارد لازم نیست)، `name`، `random`، `withDeployer`، `repo`، `branch`. مسیرهای دیگر: `GET /api/random-name`، `GET /api/accounts`، `POST /api/install` (فقط استقراردهنده).
+
+**توکن API** باید این دسترسی‌ها را داشته باشد: Workers Scripts: Edit، D1: Edit، Workers KV Storage: Edit، Account Settings: Read.
+
+راه‌انداز فایل‌ها را از `alis-tune/dist/` همین مخزن (آینه‌های GitHub raw، jsDelivr، githack) می‌گیرد و **پیش از آپلود، هش SHA-256 را با مانیفست (`control-center.json`، `deployer.json`) تطبیق می‌دهد**؛ نسخهٔ قدیمی یا دست‌کاری‌شده رد می‌شود. توکن ذخیره نمی‌شود. بروزرسانی یعنی دوباره زدن همان دکمه با همان نام.
+
+> پنل (کنترل سنتر) کاربر، ساب و کانفیگ را مدیریت می‌کند؛ مستقر کردن پروژه‌های دیگر کار **استقراردهنده** است. به همین دلیل نصب هر دو با هم پیش‌فرض است.
+
+بعد از هر تغییر در `src/` یا `panel/` باید باندل‌ها ساخته و کامیت شوند:
+
+```bash
+npm install
+npm run bundle   # dist/deployer.* و dist/control-center.*
+npm test         # استقراردهنده، باندل نهایی و راه‌انداز
+```
+
+> راه‌انداز تا وقتی فایل‌های `dist/` روی گیت‌هاب (برنچ `main`، مسیر `alis-tune/dist/`) نباشند چیزی برای گرفتن ندارد؛ اول آن‌ها را push کن.
 
 ## ساخت دوبارهٔ باندل پنل
 

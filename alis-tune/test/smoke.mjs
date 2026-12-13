@@ -6,7 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { detectProject, parseWranglerToml } from '../src/detect.js';
 import { readZip, stripTopFolder } from '../src/zip.js';
-import worker from '../src/index.js';
+const entry = process.env.DEPLOYER_ENTRY || '../src/index.js';
+const { default: worker } = await import(entry);
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ACCOUNT = 'a'.repeat(32);

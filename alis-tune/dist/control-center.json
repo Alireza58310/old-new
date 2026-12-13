@@ -1,0 +1,26 @@
+{
+  "name": "control-center",
+  "version": "3.21.1",
+  "file": "control-center.js",
+  "bytes": 1135525,
+  "sha256": "6d3edf76605ff4bcdc5a08cc233f3307ef9ecfe3a316e8e7c8fa803436aa12d9",
+  "compatibilityDate": "2024-11-06",
+  "crons": [
+    "*/15 * * * *"
+  ],
+  "vars": {
+    "BRAND": "alireza-tune"
+  },
+  "bindings": [
+    {
+      "type": "d1",
+      "name": "DB",
+      "suffix": "db"
+    },
+    {
+      "type": "kv_namespace",
+      "name": "KV",
+      "suffix": "kv"
+    }
+  ]
+}

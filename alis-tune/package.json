@@ -1,19 +1,23 @@
 {
   "name": "alireza-tune-deployer",
-  "version": "1.1.0",
+  "version": "1.3.0",
   "private": true,
   "description": "استقراردهندهٔ پنل و ورکر روی Cloudflare Workers و Pages، بدون خطای 1101",
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "check": "node --check src/index.js && node --check src/cf.js && node --check src/zip.js && node --check src/detect.js && node --check src/ui.js && node --check src/obfuscate.js && node --check src/bpb.js",
-    "test": "node test/smoke.mjs",
+    "check": "node --check src/index.js && node --check src/cf.js && node --check src/zip.js && node --check src/detect.js && node --check src/ui.js && node --check src/obfuscate.js && node --check src/bpb.js && node --check bootstrap/worker.js",
+    "test": "node test/smoke.mjs && npm run test:bundle && npm run test:bootstrap",
     "panel:build": "npm --prefix panel install && npm --prefix panel run build",
-    "panel:test": "npm --prefix panel test"
+    "panel:test": "npm --prefix panel test",
+    "bundle": "node scripts/bundle-deployer.mjs",
+    "test:bundle": "DEPLOYER_ENTRY=../dist/deployer.js node test/smoke.mjs",
+    "test:bootstrap": "node test/bootstrap.mjs"
   },
   "devDependencies": {
-    "wrangler": "^4.45.0"
+    "wrangler": "^4.45.0",
+    "esbuild": "^0.25.0"
   },
   "engines": {
     "node": ">=18.18"
