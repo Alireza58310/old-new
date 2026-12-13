@@ -3,3 +3,4 @@ a.nami1.ir
 b.nami1.ir
 aa.alisv.ir
 bb.alisv.ir
+vasl.alisv.ir
