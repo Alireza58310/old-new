@@ -1,0 +1,23 @@
+{
+  "name": "center",
+  "version": "2.0.0",
+  "file": "center.js",
+  "bytes": 105876,
+  "sha256": "7c9cdad88db64a630d225333948a5529fc22389a4fb2417aadded6234266b6f6",
+  "compatibilityDate": "2024-11-06",
+  "crons": [],
+  "vars": {
+    "BRAND": "alireza-tune"
+  },
+  "secrets": [
+    "APP_SECRET",
+    "SETUP_KEY"
+  ],
+  "bindings": [
+    {
+      "type": "d1",
+      "name": "DB",
+      "suffix": "db"
+    }
+  ]
+}
