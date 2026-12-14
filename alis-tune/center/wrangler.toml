@@ -1,0 +1,16 @@
+# کنترل سنتر ALIREZA TUNE — استقرار دستی (روش پیشنهادی: ورکر راه‌انداز، که همهٔ این‌ها را خودکار انجام می‌دهد)
+# npx wrangler d1 create alis-center-db   ← database_id را پایین بگذار
+# npx wrangler secret put APP_SECRET       ← یک رشتهٔ تصادفی ۳۲ نویسه‌ای
+# npx wrangler secret put SETUP_KEY        ← کلید ساخت اولین حساب (ادمین)
+# npx wrangler deploy
+name = "alis-center"
+main = "../dist/control-center.js"
+compatibility_date = "2024-11-06"
+
+[vars]
+BRAND = "alireza-tune"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "alis-center-db"
+database_id = "REPLACE_WITH_YOUR_D1_ID"
