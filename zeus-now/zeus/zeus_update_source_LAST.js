@@ -266,6 +266,55 @@ function getUserProtocols(user) {
 	const vless = t.includes("vl" + "e" + "ss") || (!trojan && !ss);
 	return { vless, trojan, ss };
 }
+function getUserPathKey(user) {
+	const k = user && user.path_key ? String(user.path_key) : "";
+	if (k) return k;
+	return String(((user && user.uuid) || "").split("-")[4] || "default");
+}
+// خروجی finalmask (پارامتر fm) برای کلاینت: اگه Advanced Fragment دستی پر شده همون، وگرنه از طول/تاخیر فرگمنت ساده ساخته می‌شه
+function buildFinalMaskJson(user, isTlsPort) {
+	if (user && user.advanced_frag) return String(user.advanced_frag);
+	if (isTlsPort && user && user.frag_len && user.frag_int) {
+		return JSON.stringify({ tcp: [{ type: "fragment", settings: { packets: "tlshello", length: String(user.frag_len), delay: String(user.frag_int) } }] });
+	}
+	return "";
+}
+// ثبت اتصال‌های زنده‌ی همین ایزوله؛ با تغییر uuid/path یا حذف کاربر همه‌شون فوری بسته می‌شن
+const LIVE_SOCKETS = new Set();
+const CONN_VALID_CACHE = new Map();
+function revokeUserSessions(uuids, usernames) {
+	USER_ROW_CACHE.clear();
+	CONN_VALID_CACHE.clear();
+	const us = new Set((uuids || []).filter(Boolean));
+	const ns = new Set((usernames || []).filter(Boolean));
+	for (const e of Array.from(LIVE_SOCKETS)) {
+		let hit = false;
+		try { hit = us.has(e.id()) || ns.has(e.name()); } catch (x) {}
+		if (hit) {
+			LIVE_SOCKETS.delete(e);
+			try { e.sock.close(); } catch (x) {}
+		}
+	}
+}
+// ایزوله‌های دیگه از روی دیتابیس می‌فهمن: کاربر حذف شده یا uuid/path عوض شده → اتصال بسته بشه (کش ۱۵ ثانیه‌ای برای هر uuid)
+async function isConnStillValid(env, uuid, pathKey) {
+	const now = Date.now();
+	let hit = CONN_VALID_CACHE.get(uuid);
+	if (!hit || now - hit.t > 15000) {
+		let row = null;
+		try {
+			row = await env.DB.prepare("SELECT uuid, path_key FROM users WHERE uuid = ?").bind(uuid).first();
+		} catch (e) {
+			return true;
+		}
+		hit = { t: now, row: row || null };
+		if (CONN_VALID_CACHE.size > 500) CONN_VALID_CACHE.clear();
+		CONN_VALID_CACHE.set(uuid, hit);
+	}
+	if (!hit.row) return false;
+	if (!pathKey) return true;
+	return getUserPathKey(hit.row).toLowerCase() === String(pathKey).toLowerCase();
+}
 function normalizeConnectionType(protocols, connectionType, fallback) {
 	let list = [];
 	if (Array.isArray(protocols)) list = protocols;
@@ -375,7 +424,7 @@ async function checkAutoResets(env, ctx) {
 	if (now - localLastAutoResetCheck < 3600000) return;
 	try {
 		const cache = caches.default;
-		const cacheReq = new Request("https://internal.zeus/auto_reset");
+		const cacheReq = new Request("https://internal.alis/auto_reset");
 		if (await cache.match(cacheReq)) return;
 		const row = await env.DB.prepare("SELECT value FROM settings WHERE key = 'last_auto_reset_check'").first();
 		const dbLastCheck = row ? parseInt(row.value) || 0 : 0;
@@ -399,7 +448,7 @@ async function checkAutoRotates(env, ctx) {
 	if (now - localLastIpRotateCheck < 60000) return;
 	try {
 		const cache = caches.default;
-		const cacheReq = new Request("https://internal.zeus/auto_rotate");
+		const cacheReq = new Request("https://internal.alis/auto_rotate");
 		if (await cache.match(cacheReq)) return;
 		const row = await env.DB.prepare("SELECT value FROM settings WHERE key = 'last_ip_rotate_check'").first();
 		const dbLastCheck = row ? parseInt(row.value) || 0 : 0;
@@ -679,7 +728,7 @@ export default {
 				return await Router.handleSubscription(url, env);
 			}
 			if (url.pathname === "/icon.svg" || url.pathname === "/favicon.ico" || url.pathname === "/icon.png" || url.pathname === "/apple-touch-icon.png") {
-				return new Response(ZEUS_ICON_SVG, {
+				return new Response(ALIS_ICON_SVG, {
 					headers: { "Content-Type": "image/svg+xml; charset=utf-8", "Cache-Control": "public, max-age=604800, immutable" },
 				});
 			}
@@ -831,6 +880,7 @@ const Router = {
 			const userJson = JSON.stringify({
 				username: user.username,
 				uuid: user.uuid,
+				path_key: user.path_key || null,
 				limit_gb: user.limit_gb,
 				expiry_days: user.expiry_days,
 				used_gb: (user.used_gb || 0) + ((GLOBAL_TRAFFIC_CACHE.get(user.username) || 0) / (1024 * 1024 * 1024)),
@@ -1084,7 +1134,7 @@ const Router = {
 			try {
 				const cfHeaders = {
 					Authorization: "Bearer " + currentToken,
-					"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ZeusPanel/1.0",
+					"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AlisPanel/1.0",
 				};
 				if (!currentAccountId) {
 					const accRes = await fetch("https://api.cloudflare.com/client/v4/accounts", { headers: cfHeaders });
@@ -1124,14 +1174,14 @@ const Router = {
 				newBindings.push({ type: "secret_text", name: "CF_API_TOKEN", text: currentToken });
 				newBindings.push({ type: "secret_text", name: "CF_ACCOUNT_ID", text: currentAccountId });
 				const metadata = {
-					main_module: "zeus.js",
+					main_module: "alis.js",
 					compatibility_date: "2026-07-10",
 					compatibility_flags: ["nodejs_compat"],
 					bindings: newBindings,
 				};
 				const formData = new FormData();
 				formData.append("metadata", new Blob([JSON.stringify(metadata)], { type: "application/json" }), "metadata.json");
-				formData.append("zeus.js", new Blob([newCode], { type: "application/javascript+module" }), "zeus.js");
+				formData.append("alis.js", new Blob([newCode], { type: "application/javascript+module" }), "alis.js");
 				const deployRes = await fetch(`https://api.cloudflare.com/client/v4/accounts/${currentAccountId}/workers/scripts/${scriptName}`, {
 					method: "PUT",
 					headers: cfHeaders,
@@ -1413,7 +1463,37 @@ const Router = {
 						}
 						return new Response(JSON.stringify({ success: true }), { headers: { "Content-Type": "application/json" } });
 					} else {
-						const { username: new_username, limit_gb, expiry_days, limit_req, ips, tls, port, fingerprint, ip_limit, block_porn, block_ads, frag_len, frag_int, advanced_frag, cipher_suites, tls_mask, user_proxy_iata, user_socks5, user_proxy_ip, auto_reset_vol_days, auto_reset_req_days, auto_rotate_ip, rotate_time, ip_operator, ip_count, auto_rotate_user_proxy, start_on_first_connect, enable_direct, connection_type, protocols, user_ipv6_enabled } = body;
+						const { username: new_username, limit_gb, expiry_days, limit_req, ips, tls, port, fingerprint, ip_limit, block_porn, block_ads, frag_len, frag_int, advanced_frag, cipher_suites, tls_mask, ech_config, user_proxy_iata, user_socks5, user_proxy_ip, auto_reset_vol_days, auto_reset_req_days, auto_rotate_ip, rotate_time, ip_operator, ip_count, auto_rotate_user_proxy, start_on_first_connect, enable_direct, connection_type, protocols, user_ipv6_enabled, uuid: new_uuid_raw, path_key: new_path_raw } = body;
+						// ---- تغییر UUID / Path کاربر (اعتبارسنجی قبل از هر تغییری) ----
+						const curRow = await env.DB.prepare("SELECT username, uuid, path_key FROM users WHERE username = ?").bind(username).first();
+						if (!curRow) {
+							return new Response(JSON.stringify({ error: "کاربر یافت نشد" }), { status: 404, headers: { "Content-Type": "application/json; charset=utf-8" } });
+						}
+						let newUuidVal = null;
+						let newPathVal = null;
+						{
+							const wantUuid = typeof new_uuid_raw === "string" ? new_uuid_raw.trim().toLowerCase() : "";
+							const wantPath = typeof new_path_raw === "string" ? new_path_raw.trim() : "";
+							const { results: allRows } = await env.DB.prepare("SELECT username, uuid, path_key FROM users").all();
+							if (wantUuid && wantUuid !== String(curRow.uuid || "").toLowerCase()) {
+								if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(wantUuid)) {
+									return new Response(JSON.stringify({ error: "فرمت UUID معتبر نیست" }), { status: 400, headers: { "Content-Type": "application/json; charset=utf-8" } });
+								}
+								if ((allRows || []).some((r) => r.username !== curRow.username && String(r.uuid || "").toLowerCase() === wantUuid)) {
+									return new Response(JSON.stringify({ error: "این UUID برای کاربر دیگه‌ای استفاده شده" }), { status: 400, headers: { "Content-Type": "application/json; charset=utf-8" } });
+								}
+								newUuidVal = wantUuid;
+							}
+							if (wantPath && wantPath.toLowerCase() !== getUserPathKey(curRow).toLowerCase()) {
+								if (!/^[0-9A-Za-z]{1,32}$/.test(wantPath)) {
+									return new Response(JSON.stringify({ error: "Path فقط می‌تونه حروف انگلیسی و عدد باشه (حداکثر ۳۲ کاراکتر)" }), { status: 400, headers: { "Content-Type": "application/json; charset=utf-8" } });
+								}
+								if ((allRows || []).some((r) => r.username !== curRow.username && getUserPathKey(r).toLowerCase() === wantPath.toLowerCase())) {
+									return new Response(JSON.stringify({ error: "این Path برای کاربر دیگه‌ای استفاده شده" }), { status: 400, headers: { "Content-Type": "application/json; charset=utf-8" } });
+								}
+								newPathVal = wantPath;
+							}
+						}
 						if (new_username && new_username !== username) {
 							if (!/^[a-zA-Z0-9_-]+$/.test(new_username)) {
 								return new Response(JSON.stringify({ error: "نام کاربری جدید غیرمجاز است" }), { status: 400, headers: { "Content-Type": "application/json; charset=utf-8" } });
@@ -1444,11 +1524,28 @@ const Router = {
 						await env.DB.prepare("UPDATE users SET username = ?, limit_gb = ?, expiry_days = ?, limit_req = ?, ips = ?, tls = ?, port = ?, fingerprint = ?, max_connections = ?, ip_limit = ?, block_porn = ?, block_ads = ?, frag_len = ?, frag_int = ?, advanced_frag = ?, cipher_suites = ?, tls_mask = ?, user_proxy_iata = ?, user_socks5 = ?, user_proxy_ip = ?, auto_reset_vol_days = ?, auto_reset_req_days = ?, auto_rotate_ip = ?, rotate_time = ?, ip_operator = ?, ip_count = ?, auto_rotate_user_proxy = ?, start_on_first_connect = ?, enable_direct = ?, user_ipv6_enabled = ?, trojan_hash = COALESCE(trojan_hash, ?), connection_type = COALESCE(?, connection_type) WHERE username = ?")
 							.bind(new_username || username, limit_gb ? parseFloat(limit_gb) : null, expiry_days ? parseInt(expiry_days) : null, limit_req ? parseInt(limit_req) : null, ips || null, tls, port, fingerprint || "unsafe", ip_limit ? parseInt(ip_limit) : null, ip_limit ? parseInt(ip_limit) : null, block_porn ? 1 : 0, block_ads ? 1 : 0, frag_len !== undefined ? frag_len : "200-3000", frag_int !== undefined ? frag_int : "1-2", advanced_frag || null, cipher_suites || null, tls_mask || null, user_proxy_iata || null, user_socks5 || null, user_proxy_ip || null, auto_reset_vol_days ? parseInt(auto_reset_vol_days) : 0, auto_reset_req_days ? parseInt(auto_reset_req_days) : 0, auto_rotate_ip || 0, rotate_time || 0, ip_operator || "all", ip_count || 20, auto_rotate_user_proxy ? 1 : 0, start_on_first_connect ? 1 : 0, enable_direct !== undefined ? (enable_direct ? 1 : 0) : 1, user_ipv6_enabled ? 1 : 0, trojanHashForUpdate, normalizeConnectionType(protocols, connection_type, null), username)
 							.run();
+						if (ech_config !== undefined) {
+							const echOk = (typeof ech_config === "string" && ech_config.length <= 300 && !/[\s"'<>\\]/.test(ech_config)) ? (ech_config || null) : null;
+							await env.DB.prepare("UPDATE users SET ech_config = ? WHERE username = ?").bind(echOk, new_username || username).run();
+						}
+						if (newUuidVal || newPathVal) {
+							const finalName = new_username || username;
+							if (newUuidVal) {
+								await env.DB.prepare("UPDATE users SET uuid = ?, trojan_hash = ?, active_ips = NULL WHERE username = ?").bind(newUuidVal, sha224Pure(newUuidVal), finalName).run();
+							}
+							if (newPathVal) {
+								await env.DB.prepare("UPDATE users SET path_key = ? WHERE username = ?").bind(newPathVal, finalName).run();
+							}
+							// کاربر با کانفیگ قدیمی دیگه نمی‌تونه وصل بشه و اتصال‌های زنده هم قطع می‌شن
+							revokeUserSessions([curRow.uuid, newUuidVal], [username, new_username]);
+						}
 						return new Response(JSON.stringify({ success: true }), { headers: { "Content-Type": "application/json" } });
 					}
 				}
 				if (request.method === "DELETE") {
+					const delRow = await env.DB.prepare("SELECT uuid FROM users WHERE username = ?").bind(username).first();
 					await env.DB.prepare("DELETE FROM users WHERE username = ?").bind(username).run();
+					revokeUserSessions([delRow && delRow.uuid], [username]);
 					return new Response(JSON.stringify({ success: true }), { headers: { "Content-Type": "application/json" } });
 				}
 			} else {
@@ -1532,7 +1629,7 @@ const Router = {
 					}
 				}
 				if (request.method === "POST") {
-					const { username, uuid, limit_gb, expiry_days, limit_req, ips, tls, port, fingerprint, ip_limit, used_gb, used_req, created_at, is_active, block_porn, block_ads, frag_len, frag_int, advanced_frag, cipher_suites, tls_mask, ech_config, user_proxy_iata, user_socks5, user_proxy_ip, auto_reset_vol_days, auto_reset_req_days, auto_rotate_ip, rotate_time, ip_operator, ip_count, auto_rotate_user_proxy, start_on_first_connect, enable_direct, connection_type, protocols, user_ipv6_enabled } = await readJsonBody(request);
+					const { username, uuid, limit_gb, expiry_days, limit_req, ips, tls, port, fingerprint, ip_limit, used_gb, used_req, created_at, is_active, block_porn, block_ads, frag_len, frag_int, advanced_frag, cipher_suites, tls_mask, ech_config, user_proxy_iata, user_socks5, user_proxy_ip, auto_reset_vol_days, auto_reset_req_days, auto_rotate_ip, rotate_time, ip_operator, ip_count, auto_rotate_user_proxy, start_on_first_connect, enable_direct, connection_type, protocols, user_ipv6_enabled, path_key } = await readJsonBody(request);
 					if (!username) {
 						return new Response(JSON.stringify({ error: "نام کاربری اجباری است" }), { status: 400, headers: { "Content-Type": "application/json" } });
 					}
@@ -1544,10 +1641,14 @@ const Router = {
 					}
 					let finalUuid = uuid;
 					if (!finalUuid) {
-						const randomHex = Array.from(crypto.getRandomValues(new Uint8Array(6)))
-							.map((b) => b.toString(16).padStart(2, "0"))
-							.join("");
-						finalUuid = `50414e45-4c5f-5a45-5553-${randomHex}`;
+						finalUuid = crypto.randomUUID();
+					}
+					let finalPathKey = null;
+					if (typeof path_key === "string" && /^[0-9A-Za-z]{1,32}$/.test(path_key.trim())) {
+						finalPathKey = path_key.trim();
+					} else if (!uuid) {
+						// کاربر جدید: path تصادفی مخصوص خودش (کاربرهای ایمپورت‌شده با uuid قدیمی، مسیر قبلی‌شون رو نگه می‌دارن)
+						finalPathKey = Array.from(crypto.getRandomValues(new Uint8Array(8))).map((b) => b.toString(16).padStart(2, "0")).join("");
 					}
 					const parsedUsedGb = parseFloat(used_gb);
 					const finalUsedGb = !isNaN(parsedUsedGb) ? parsedUsedGb : 0;
@@ -1565,8 +1666,8 @@ const Router = {
 						const nowTime = Date.now();
 						const trojanHash = sha224Pure(finalUuid);
 						const finalConnType = normalizeConnectionType(protocols, connection_type, "vl" + "e" + "ss");
-						await env.DB.prepare("INSERT INTO users (username, uuid, limit_gb, expiry_days, limit_req, ips, connection_type, tls, port, fingerprint, max_connections, ip_limit, used_gb, used_req, created_at, is_active, block_porn, block_ads, frag_len, frag_int, advanced_frag, cipher_suites, tls_mask, ech_config, user_proxy_iata, user_socks5, user_proxy_ip, auto_reset_vol_days, auto_reset_req_days, last_reset_vol_time, last_reset_req_time, auto_rotate_ip, rotate_time, ip_operator, ip_count, last_rotate_time, auto_rotate_user_proxy, start_on_first_connect, trojan_hash, enable_direct, user_ipv6_enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-							.bind(username, finalUuid, limit_gb ? parseFloat(limit_gb) : null, expiry_days ? parseInt(expiry_days) : null, limit_req ? parseInt(limit_req) : null, ips || null, finalConnType, tls, port, fingerprint || "unsafe", ip_limit ? parseInt(ip_limit) : null, ip_limit ? parseInt(ip_limit) : null, finalUsedGb, finalUsedReq, finalCreatedAt, finalIsActive, block_porn ? 1 : 0, block_ads ? 1 : 0, frag_len !== undefined ? frag_len : "200-3000", frag_int !== undefined ? frag_int : "1-2", advanced_frag || null, cipher_suites || null, tls_mask || null, (typeof ech_config === "string" && ech_config.length <= 300 && !/[\s"'<>\\]/.test(ech_config)) ? (ech_config || null) : null, user_proxy_iata || null, user_socks5 || null, user_proxy_ip || null, auto_reset_vol_days ? parseInt(auto_reset_vol_days) : 0, auto_reset_req_days ? parseInt(auto_reset_req_days) : 0, todayUtc, todayUtc, auto_rotate_ip || 0, rotate_time || 0, ip_operator || "all", ip_count || 20, nowTime, auto_rotate_user_proxy ? 1 : 0, start_on_first_connect ? 1 : 0, trojanHash, enable_direct !== undefined ? (enable_direct ? 1 : 0) : 1, user_ipv6_enabled ? 1 : 0)
+						await env.DB.prepare("INSERT INTO users (username, uuid, limit_gb, expiry_days, limit_req, ips, connection_type, tls, port, fingerprint, max_connections, ip_limit, used_gb, used_req, created_at, is_active, block_porn, block_ads, frag_len, frag_int, advanced_frag, cipher_suites, tls_mask, ech_config, user_proxy_iata, user_socks5, user_proxy_ip, auto_reset_vol_days, auto_reset_req_days, last_reset_vol_time, last_reset_req_time, auto_rotate_ip, rotate_time, ip_operator, ip_count, last_rotate_time, auto_rotate_user_proxy, start_on_first_connect, trojan_hash, enable_direct, user_ipv6_enabled, path_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+							.bind(username, finalUuid, limit_gb ? parseFloat(limit_gb) : null, expiry_days ? parseInt(expiry_days) : null, limit_req ? parseInt(limit_req) : null, ips || null, finalConnType, tls, port, fingerprint || "unsafe", ip_limit ? parseInt(ip_limit) : null, ip_limit ? parseInt(ip_limit) : null, finalUsedGb, finalUsedReq, finalCreatedAt, finalIsActive, block_porn ? 1 : 0, block_ads ? 1 : 0, frag_len !== undefined ? frag_len : "200-3000", frag_int !== undefined ? frag_int : "1-2", advanced_frag || null, cipher_suites || null, tls_mask || null, (typeof ech_config === "string" && ech_config.length <= 300 && !/[\s"'<>\\]/.test(ech_config)) ? (ech_config || null) : null, user_proxy_iata || null, user_socks5 || null, user_proxy_ip || null, auto_reset_vol_days ? parseInt(auto_reset_vol_days) : 0, auto_reset_req_days ? parseInt(auto_reset_req_days) : 0, todayUtc, todayUtc, auto_rotate_ip || 0, rotate_time || 0, ip_operator || "all", ip_count || 20, nowTime, auto_rotate_user_proxy ? 1 : 0, start_on_first_connect ? 1 : 0, trojanHash, enable_direct !== undefined ? (enable_direct ? 1 : 0) : 1, user_ipv6_enabled ? 1 : 0, finalPathKey)
 							.run();
 						return new Response(JSON.stringify({ success: true }), { headers: { "Content-Type": "application/json" } });
 					} catch (err) {
@@ -1584,7 +1685,7 @@ const Router = {
 let schemaEnsured = false;
 let schemaPromise = null;
 let schemaStartedAt = 0;
-const SCHEMA_VERSION = "3";
+const SCHEMA_VERSION = "4";
 let cachedPanelPassword = null;
 const DbService = {
 	async ensureSchema(db) {
@@ -1647,6 +1748,7 @@ const DbService = {
 					{ name: "auto_rotate_user_proxy", def: "INTEGER DEFAULT 0" },
 					{ name: "enable_direct", def: "INTEGER DEFAULT 1" },
 					{ name: "user_ipv6_enabled", def: "INTEGER DEFAULT 0" },
+					{ name: "path_key", def: "TEXT DEFAULT NULL" },
 				];
 				const stmts = [];
 				for (const col of colsToAdd) {
@@ -1750,7 +1852,7 @@ const SubscriptionService = {
 			.map((p) => p.trim())
 			.filter((p) => p.length > 0);
 		const fp = user.fingerprint || "unsafe";
-		const dynPath = encodeURIComponent("/stream/aaaaaaaaaa/" + ((user.uuid || "").split("-")[4] || "default"));
+		const dynPath = encodeURIComponent("/stream/aaaaaaaaaa/" + getUserPathKey(user));
 		const protoFlags = getUserProtocols(user);
 		const links = [];
 		const m1 = decodeURIComponent("%E2%9A%A0%EF%B8%8F%D9%BE%D9%86%D9%84%20%D8%B1%D8%A7%DB%8C%DA%AF%D8%A7%D9%86%D9%87%2B%D9%86%D9%81%D8%B1%D9%88%D8%B4%20%DA%A9.%D8%B5%D8%B5%D8%B5.%DA%A9%D8%B4%D8%B4%D8%B4%D8%B4%E2%9A%A0%EF%B8%8F");
@@ -1776,7 +1878,7 @@ const SubscriptionService = {
 		}
 		const infoRemark = "📊 remaining | \u200E" + remVol + " | \u200E" + remTime + " | \u200E" + remReq;
 		if (showInfo) links.push("vl" + "e" + "ss://" + user.uuid + "@" + host + ":80?path=" + dynPath + "&security=none&encryption=none&host=" + host + "&fp=" + fp + "&type=ws#" + encodeURIComponent(infoRemark));
-		const rawPath = "/stream/aaaaaaaaaa/" + ((user.uuid || "").split("-")[4] || "default");
+		const rawPath = "/stream/aaaaaaaaaa/" + getUserPathKey(user);
 		let proxyList = [];
 		try {
 			if (user.user_socks5 && user.user_socks5.trim().startsWith("[")) {
@@ -1882,7 +1984,8 @@ const SubscriptionService = {
 					const isTlsPort = TLS_PORTS.has(portStr);
 					const tlsVal = isTlsPort ? "tls" : "none";
 					let userFrag = user.frag_len && user.frag_int ? "&fragment=" + user.frag_len + "," + user.frag_int : "";
-					if (user.advanced_frag) userFrag += "&fm=" + encodeURIComponent(user.advanced_frag);
+					const fmJson = buildFinalMaskJson(user, isTlsPort);
+					if (fmJson) userFrag += "&fm=" + encodeURIComponent(fmJson);
 					if (user.cipher_suites) userFrag += "&cs=" + encodeURIComponent(user.cipher_suites);
 					if (user.tls_mask) userFrag += "&mask=" + encodeURIComponent(user.tls_mask);
 					if (user.ech_config) userFrag += "&ech=" + encodeURIComponent(user.ech_config);
@@ -1928,7 +2031,8 @@ const SubscriptionService = {
 		const fp = user.fingerprint || "unsafe";
 		const safeFp = fp === "unsafe" ? "chrome" : fp;
 		const sni = user.tls_mask || host;
-		const rawPath = "/stream/aaaaaaaaaa/" + ((user.uuid || "").split("-")[4] || "default");
+		const fragOn = !!((user.frag_len && user.frag_int) || user.advanced_frag);
+		const rawPath = "/stream/aaaaaaaaaa/" + getUserPathKey(user);
 
 		let proxyList = [];
 		try {
@@ -1965,7 +2069,7 @@ const SubscriptionService = {
 					const isTlsPort = TLS_PORTS.has(portStr);
 					let outbound = {
 						type: "vless",
-						tag: `ZEUS-VLESS-${ip}-${portStr}-loc${locIdx}`,
+						tag: `ALIS-VLESS-${ip}-${portStr}-loc${locIdx}`,
 						server: ip,
 						server_port: parseInt(portStr),
 						uuid: user.uuid,
@@ -1973,27 +2077,27 @@ const SubscriptionService = {
 						transport: { type: "ws", path: currentDynPath, headers: { Host: host } },
 					};
 					if (isTlsPort) {
-						outbound.tls = { enabled: true, server_name: sni, insecure: false, utls: { enabled: true, fingerprint: safeFp } };
+						outbound.tls = { enabled: true, server_name: sni, insecure: false, utls: { enabled: true, fingerprint: safeFp }, ...(fragOn ? { fragment: true } : {}) };
 					}
 					if (protoFlags.vless) outbounds.push(outbound);
 					if (enableTrojan) {
 						let trojanOutbound = {
 							type: "trojan",
-							tag: `ZEUS-Trojan-${ip}-${portStr}-loc${locIdx}`,
+							tag: `ALIS-Trojan-${ip}-${portStr}-loc${locIdx}`,
 							server: ip,
 							server_port: parseInt(portStr),
 							password: user.uuid,
 							transport: { type: "ws", path: currentDynPath, headers: { Host: host } },
 						};
 						if (isTlsPort) {
-							trojanOutbound.tls = { enabled: true, server_name: sni, insecure: false, utls: { enabled: true, fingerprint: safeFp } };
+							trojanOutbound.tls = { enabled: true, server_name: sni, insecure: false, utls: { enabled: true, fingerprint: safeFp }, ...(fragOn ? { fragment: true } : {}) };
 						}
 						outbounds.push(trojanOutbound);
 					}
 					if (protoFlags.ss) {
 						outbounds.push({
 							type: "shadowsocks",
-							tag: `ZEUS-SS-${ip}-${portStr}-loc${locIdx}`,
+							tag: `ALIS-SS-${ip}-${portStr}-loc${locIdx}`,
 							server: ip,
 							server_port: parseInt(portStr),
 							method: "aes-256-gcm",
@@ -2181,6 +2285,15 @@ async function handlevIees(env, storedData = null, ctx = null, request = null) {
 	serverSock.addEventListener("error", releaseIsolateSlot);
 	let username = null;
 	let validUUID = null;
+	let connPathKey = "";
+	if (request) {
+		try { connPathKey = String(new URL(request.url).pathname.split("/")[3] || "").toLowerCase(); } catch (e) {}
+	}
+	const liveEntry = { sock: serverSock, id: () => validUUID, name: () => username };
+	LIVE_SOCKETS.add(liveEntry);
+	const dropLive = () => { LIVE_SOCKETS.delete(liveEntry); };
+	serverSock.addEventListener("close", dropLive);
+	serverSock.addEventListener("error", dropLive);
 	let targetDns = "8.8.4.4";
 	let targetDoh = "https://cloudflare-dns.com/dns-query";
 	function addBytes(bytes) {
@@ -2287,6 +2400,11 @@ async function handlevIees(env, storedData = null, ctx = null, request = null) {
 				serverSock.send(new Uint8Array(0));
 				if (!validUUID || !username) {
 					heartbeat = setTimeout(runHeartbeat, Math.floor(Math.random() * 5000) + 20000);
+					return;
+				}
+				if (!(await isConnStillValid(env, validUUID, connPathKey))) {
+					clearTimeout(heartbeat);
+					closeSocketQuietly(serverSock);
 					return;
 				}
 				const nowTime = Date.now();
@@ -2548,7 +2666,7 @@ async function handlevIees(env, storedData = null, ctx = null, request = null) {
 				const reqUrl = new URL(request.url);
 				// پیشوند بعد از /stream/ هرچی باشه قبول می‌شه؛ فقط کلید کاربر (بخش آخر uuid) باید تو مسیر باشه.
 				// (قبلاً پیشوند ثابت بود و کانفیگ‌های قدیمی/ساب‌های کش‌شده‌ی کلاینت با پیشوند فرق داشتن → بسته می‌شدن)
-				const pathKey = ((user.uuid || "").split("-")[4] || "default").toLowerCase();
+				const pathKey = getUserPathKey(user).toLowerCase();
 				const pathOk = /^\/stream\/[^\/]+\//.test(reqUrl.pathname) && reqUrl.pathname.toLowerCase().split("/")[3] === pathKey;
 				if (!pathOk) {
 					serverSock.close();
@@ -2786,6 +2904,17 @@ async function handlevIees(env, storedData = null, ctx = null, request = null) {
 			serverSock.close();
 			return;
 		}
+		if (request) {
+			let trojanPathOk = false;
+			try {
+				const rp = new URL(request.url).pathname;
+				trojanPathOk = /^\/stream\/[^\/]+\//.test(rp) && rp.toLowerCase().split("/")[3] === getUserPathKey(user).toLowerCase();
+			} catch (e) {}
+			if (!trojanPathOk) {
+				serverSock.close();
+				return;
+			}
+		}
 		let offset = 58;
 		if (chunkBuffer.byteLength < offset + 2) {
 			isHeaderParsing = false;
@@ -2992,8 +3121,12 @@ async function handlevIees(env, storedData = null, ctx = null, request = null) {
 		if (!ssUser) {
 			let found = null;
 			try {
-				const { results } = await getCachedUserRowsLike(env, "SELECT * FROM users WHERE uuid LIKE ? LIMIT 8", "%-" + ssPathKey);
-				found = (results || []).find((r) => String(String(r.uuid || "").split("-")[4] || "").toLowerCase() === ssPathKey) || null;
+				const { results: byKey } = await getCachedUserRowsLike(env, "SELECT * FROM users WHERE path_key = ? COLLATE NOCASE LIMIT 8", ssPathKey);
+				found = (byKey || []).find((r) => getUserPathKey(r).toLowerCase() === ssPathKey) || null;
+				if (!found) {
+					const { results: legacy } = await getCachedUserRowsLike(env, "SELECT * FROM users WHERE uuid LIKE ? LIMIT 8", "%-" + ssPathKey);
+					found = (legacy || []).find((r) => !r.path_key && getUserPathKey(r).toLowerCase() === ssPathKey) || null;
+				}
 			} catch (e) {}
 			if (!found || !getUserProtocols(found).ss) {
 				serverSock.close();
@@ -4265,27 +4398,27 @@ async function connectHttp(proxyStr, destAddr, destPort, initialData) {
 		throw e;
 	}
 }
-const ZEUS_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+const ALIS_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
-    <radialGradient id="zeusBg" cx="50%" cy="50%" r="50%">
+    <radialGradient id="alisBg" cx="50%" cy="50%" r="50%">
       <stop offset="0%" stop-color="#0e2348"/>
       <stop offset="100%" stop-color="#020617"/>
     </radialGradient>
-    <filter id="zeusGlow" x="-20%" y="-20%" width="140%" height="140%">
+    <filter id="alisGlow" x="-20%" y="-20%" width="140%" height="140%">
       <feDropShadow dx="0" dy="0" stdDeviation="16" flood-color="#3b82f6" flood-opacity="0.6"/>
     </filter>
   </defs>
   <rect width="512" height="512" rx="128" fill="#000000"/>
-  <rect x="48" y="48" width="416" height="416" rx="96" fill="url(#zeusBg)" stroke="#3b82f6" stroke-width="16" filter="url(#zeusGlow)"/>
+  <rect x="48" y="48" width="416" height="416" rx="96" fill="url(#alisBg)" stroke="#3b82f6" stroke-width="16" filter="url(#alisGlow)"/>
   <rect x="56" y="56" width="400" height="400" rx="88" fill="none" stroke="#60a5fa" stroke-width="4" stroke-opacity="0.4"/>
-  <g transform="translate(128, 128) scale(10.666)" filter="url(#zeusGlow)">
+  <g transform="translate(128, 128) scale(10.666)" filter="url(#alisGlow)">
     <path d="M13 10V3L4 14h7v7l9-11h-7z" fill="#38bdf8" fill-opacity="0.3" stroke="#60a5fa" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
 </svg>`;
 const PWA_MANIFEST = JSON.stringify({
-	name: "ZEUS Panel",
-	short_name: "ZEUS Panel",
-	description: "پنل مدیریت پیشرفته کانفیگ و کاربران زئوس",
+	name: "Alis Panel",
+	short_name: "Alis Panel",
+	description: "پنل مدیریت پیشرفته کانفیگ و کاربران آلیس",
 	start_url: "/panel",
 	scope: "/",
 	display: "standalone",
@@ -4300,7 +4433,7 @@ const PWA_MANIFEST = JSON.stringify({
 	categories: ["utilities", "productivity"]
 });
 const PWA_SERVICE_WORKER = `
-const CACHE_NAME = "zeus-pwa-cache-v1";
+const CACHE_NAME = "alis-pwa-cache-v1";
 const STATIC_ASSETS = [
 	"https://cdn.tailwindcss.com",
 	"https://cdn.jsdelivr.net/npm/sortablejs@1.15.2/Sortable.min.js",
@@ -4803,7 +4936,7 @@ const HTML_TEMPLATES = {
 			<h2 class="text-xl font-bold mb-4 text-center text-orange-600 dark:text-orange-400">بازیابی رمز پـنـل</h2>
 			<div class="mb-5 p-3 bg-orange-50 dark:bg-orange-900/20 border border-orange-200 dark:border-orange-800/50 rounded-md text-xs leading-relaxed text-orange-800 dark:text-orange-300">
 				برای احراز هویت و اثبات مالکیت پـنـل، از طریق دکمه زیر وارد کلودفلر شوید و توکن دریافتی را کپی کرده و در کادر زیر وارد کنید.
-				<a href="https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_kv_storage%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22d1%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22workers_subdomain%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_analytics%22%2C%22type%22%3A%22read%22%7D%5D&accountId=*&zoneId=all&name=Zeus-Deployer-Token" target="_blank" class="mt-3 w-full flex items-center justify-center gap-2 py-2 bg-transparent border-2 border-green-600 text-green-700 hover:bg-green-900/20 hover:text-green-800 dark:border-green-500 dark:text-green-500 dark:hover:bg-green-900/40 dark:hover:text-green-400 rounded-md font-bold transition shadow-md">
+				<a href="https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_kv_storage%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22d1%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22workers_subdomain%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_analytics%22%2C%22type%22%3A%22read%22%7D%5D&accountId=*&zoneId=all&name=Alis-Deployer-Token" target="_blank" class="mt-3 w-full flex items-center justify-center gap-2 py-2 bg-transparent border-2 border-green-600 text-green-700 hover:bg-green-900/20 hover:text-green-800 dark:border-green-500 dark:text-green-500 dark:hover:bg-green-900/40 dark:hover:text-green-400 rounded-md font-bold transition shadow-md">
 					<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"></path></svg>
 					دریافت توکن
 				</a>
@@ -4900,7 +5033,7 @@ const HTML_TEMPLATES = {
 	<style>
 		body { font-family: 'Vazirmatn', sans-serif; }
 		/* پرچم‌های SVG برای سازگاری با ویندوز */
-		.zeus-flag {
+		.alis-flag {
 			display: inline-block;
 			width: 1.35em;
 			height: 1em;
@@ -4910,7 +5043,7 @@ const HTML_TEMPLATES = {
 			background-position: 50%;
 			background-repeat: no-repeat;
 		}
-		.zeus-flag-globe {
+		.alis-flag-globe {
 			font-size: 1.1em;
 			line-height: 1;
 			vertical-align: -0.05em;
@@ -5395,7 +5528,7 @@ const HTML_TEMPLATES = {
 		<div class="flex justify-between items-center mb-4 relative z-10">
 			<h3 class="text-sm font-black text-gray-900 dark:text-white flex items-center gap-2">
 				<span class="text-lg">📲</span>
-				<span id="pwa-modal-title">راهنمای نصب اپلیکیشن زئوس</span>
+				<span id="pwa-modal-title">راهنمای نصب اپلیکیشن آلیس</span>
 			</h3>
 			<button onclick="togglePwaModal(false)" class="p-1 rounded-md text-gray-400 hover:text-red-500 cursor-pointer transition">
 				<svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
@@ -5406,7 +5539,7 @@ const HTML_TEMPLATES = {
 				<svg class="w-6 h-6 text-green-600 dark:text-green-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
 			</div>
 			<div>
-				<h4 class="text-xs font-black text-gray-900 dark:text-white">پنل زئوس</h4>
+				<h4 class="text-xs font-black text-gray-900 dark:text-white">پنل آلیس</h4>
 				<span class="text-[10px] text-gray-500 dark:text-zinc-400 block">اپلیکیشن پیشرفته و مستقل وب (PWA)</span>
 			</div>
 		</div>
@@ -5457,13 +5590,13 @@ const HTML_TEMPLATES = {
 		
 		<div class="text-xs text-gray-600 dark:text-gray-300 mb-4 leading-relaxed font-medium text-justify space-y-2">
 			<p>
-				با کمال تأسف به اطلاع می‌رسانیم که مخزن گیت‌هاب پروژه زئوس به دلیل گزارش‌های کذب و مغرضانه برخی از افراد سودجو و <strong>فروشندگان کانفیگ</strong> مسدود شده است.
+				با کمال تأسف به اطلاع می‌رسانیم که مخزن گیت‌هاب پروژه آلیس به دلیل گزارش‌های کذب و مغرضانه برخی از افراد سودجو و <strong>فروشندگان کانفیگ</strong> مسدود شده است.
 			</p>
 			<p>
 				این شیادین با انتشار شایعات بی‌اساس مبنی بر ناامن بودن پنل یا سرقت اطلاعات، قصد تخریب این پروژه رایگان را دارند تا منافع مالی خود را حفظ کنند.
 			</p>
 			<p>
-				پروژه زئوس همواره بر پایه شفافیت مطلق بنا شده است. برای اثبات این موضوع، سورس‌کد کامل پنل در دسترس شماست. لطفاً به شایعات توجه نکنید و برای اطمینان خاطر، کدها را مستقلاً با ابزارهای هوش مصنوعی بررسی کنید تا به سلامت و امنیت کامل پروژه پی ببرید.
+				پروژه آلیس همواره بر پایه شفافیت مطلق بنا شده است. برای اثبات این موضوع، سورس‌کد کامل پنل در دسترس شماست. لطفاً به شایعات توجه نکنید و برای اطمینان خاطر، کدها را مستقلاً با ابزارهای هوش مصنوعی بررسی کنید تا به سلامت و امنیت کامل پروژه پی ببرید.
 			</p>
 			<p class="text-amber-600 dark:text-amber-400 font-bold text-center mt-2 border-t border-gray-100 dark:border-zinc-800/50 pt-2.5">
 				ادامه این مسیر و مقابله با این تخریب‌ها برای ما بسیار دشوار شده است. حمایت‌های شما تنها دلگرمی ما برای سرپا نگه داشتن این پروژه است.
@@ -5472,7 +5605,7 @@ const HTML_TEMPLATES = {
 		
 		<div class="flex flex-col gap-2 mt-auto">
 			<div class="flex flex-col sm:flex-row gap-2 w-full">
-				<button onclick="downloadZeusSource()" class="flex-1 py-2 bg-transparent border-2 border-blue-600 text-blue-700 hover:bg-blue-900/20 hover:text-blue-800 dark:border-blue-500 dark:text-blue-400 dark:hover:bg-blue-900/40 dark:hover:text-blue-300 font-bold rounded-md text-[11px] transition duration-300 shadow-sm flex items-center justify-center gap-1.5">
+				<button onclick="downloadAlisSource()" class="flex-1 py-2 bg-transparent border-2 border-blue-600 text-blue-700 hover:bg-blue-900/20 hover:text-blue-800 dark:border-blue-500 dark:text-blue-400 dark:hover:bg-blue-900/40 dark:hover:text-blue-300 font-bold rounded-md text-[11px] transition duration-300 shadow-sm flex items-center justify-center gap-1.5">
 					<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4"></path></svg>
 					دریافت سورس‌کد
 				</button>
@@ -5698,10 +5831,27 @@ const HTML_TEMPLATES = {
 									<span class="absolute inset-y-0 right-0 flex items-center pr-3 pointer-events-none text-gray-400">
 										<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"></path></svg>
 									</span>
-									<input type="text" id="input-name" placeholder="zeus" dir="ltr" class="w-full pl-3 pr-9 py-2.5 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-semibold text-gray-800 dark:text-zinc-100 placeholder-gray-400 transition shadow-sm">
+									<input type="text" id="input-name" placeholder="alis" dir="ltr" class="w-full pl-3 pr-9 py-2.5 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-semibold text-gray-800 dark:text-zinc-100 placeholder-gray-400 transition shadow-sm">
 								</div>
 							</div>
 							
+							<div class="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 bg-amber-50/60 dark:bg-amber-950/10 border border-amber-200/70 dark:border-amber-900/40 rounded-xl">
+								<div>
+									<div class="flex items-center justify-between mb-1">
+										<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400">UUID کاربر</label>
+										<button type="button" onclick="alisFillOne('uuid')" class="text-[10px] font-bold text-blue-600 dark:text-blue-400">🎲 تصادفی</button>
+									</div>
+									<input type="text" id="input-user-uuid" dir="ltr" spellcheck="false" autocomplete="off" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-[11px] font-mono font-semibold text-gray-800 dark:text-zinc-100 placeholder-gray-400 shadow-sm">
+								</div>
+								<div>
+									<div class="flex items-center justify-between mb-1">
+										<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400">Path کاربر <span class="font-mono text-gray-400">/stream/aaaaaaaaaa/…</span></label>
+										<button type="button" onclick="alisFillOne('path')" class="text-[10px] font-bold text-blue-600 dark:text-blue-400">🎲 تصادفی</button>
+									</div>
+									<input type="text" id="input-user-path" dir="ltr" spellcheck="false" autocomplete="off" maxlength="32" placeholder="a1b2c3d4e5f6a7b8" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-[11px] font-mono font-semibold text-gray-800 dark:text-zinc-100 placeholder-gray-400 shadow-sm">
+								</div>
+								<p class="sm:col-span-2 text-[10px] font-bold text-amber-700 dark:text-amber-400">⚠️ با تغییر UUID یا Path، کانفیگ فعلی این کاربر فوراً از کار می‌افته و اتصال‌های زنده‌ش قطع می‌شه؛ ساب‌لینک جدید رو بده.</p>
+							</div>
 							<div class="p-4 bg-gray-50/70 dark:bg-amoled-input/30 border border-gray-200/70 dark:border-amoled-border rounded-xl space-y-4">
 								<div class="space-y-3">
 									<h4 class="text-xs font-black text-gray-700 dark:text-zinc-300 flex items-center gap-1.5">
@@ -6288,8 +6438,8 @@ const HTML_TEMPLATES = {
 					محیط <code class="font-bold">CMD</code> (Command Prompt) را در ویندوز باز کنید و کد زیر را برای اجرای اسکنر در آن پیست کنید و اینتر بزنید.
 				</p>
 				<div class="flex flex-col gap-2">
-					<div class="w-full bg-gray-100 dark:bg-amoled-input border border-gray-300 dark:border-amoled-border rounded-md p-2.5 text-[10px] font-mono text-left text-gray-800 dark:text-zinc-300 break-all select-all overflow-x-auto whitespace-pre-wrap max-h-24 overflow-y-auto" dir="ltr">powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13; $wc = New-Object System.Net.WebClient; $wc.Encoding = [System.Text.Encoding]::UTF8; $text = ($wc.DownloadString('https://raw.githubusercontent.com/Alireza58310/old-new/refs/heads/main/bezan/zeus/zeus-scanner.txt') -split '---POWERSHELL---')[1].Trim(); [IO.File]::WriteAllText('zeus-scanner.ps1', $text, [System.Text.Encoding]::UTF8); .\zeus-scanner.ps1"</div>
-					<button type="button" onclick="copyScannerCode('powershell -ExecutionPolicy Bypass -Command &quot;[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13; $wc = New-Object System.Net.WebClient; $wc.Encoding = [System.Text.Encoding]::UTF8; $text = ($wc.DownloadString(\\'https://raw.githubusercontent.com/Alireza58310/old-new/refs/heads/main/bezan/zeus/zeus-scanner.txt\\') -split \\'---POWERSHELL---\\')[1].Trim(); [IO.File]::WriteAllText(\\'zeus-scanner.ps1\\', $text, [System.Text.Encoding]::UTF8); .\\\\zeus-scanner.ps1&quot;', this)" class="w-full flex items-center justify-center gap-1.5 py-2 bg-white dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 text-gray-600 dark:text-zinc-300 hover:bg-gray-50 dark:hover:bg-zinc-700/80 rounded text-xs font-bold transition shadow-sm">
+					<div class="w-full bg-gray-100 dark:bg-amoled-input border border-gray-300 dark:border-amoled-border rounded-md p-2.5 text-[10px] font-mono text-left text-gray-800 dark:text-zinc-300 break-all select-all overflow-x-auto whitespace-pre-wrap max-h-24 overflow-y-auto" dir="ltr">powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13; $wc = New-Object System.Net.WebClient; $wc.Encoding = [System.Text.Encoding]::UTF8; $text = ($wc.DownloadString('https://raw.githubusercontent.com/Alireza58310/old-new/refs/heads/main/bezan/zeus/zeus-scanner.txt') -split '---POWERSHELL---')[1].Trim(); [IO.File]::WriteAllText('alis-scanner.ps1', $text, [System.Text.Encoding]::UTF8); .\alis-scanner.ps1"</div>
+					<button type="button" onclick="copyScannerCode('powershell -ExecutionPolicy Bypass -Command &quot;[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13; $wc = New-Object System.Net.WebClient; $wc.Encoding = [System.Text.Encoding]::UTF8; $text = ($wc.DownloadString(\\'https://raw.githubusercontent.com/Alireza58310/old-new/refs/heads/main/bezan/zeus/zeus-scanner.txt\\') -split \\'---POWERSHELL---\\')[1].Trim(); [IO.File]::WriteAllText(\\'alis-scanner.ps1\\', $text, [System.Text.Encoding]::UTF8); .\\\\alis-scanner.ps1&quot;', this)" class="w-full flex items-center justify-center gap-1.5 py-2 bg-white dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 text-gray-600 dark:text-zinc-300 hover:bg-gray-50 dark:hover:bg-zinc-700/80 rounded text-xs font-bold transition shadow-sm">
 						<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"></path></svg>
 						<span>کپی کد CMD</span>
 					</button>
@@ -6559,7 +6709,7 @@ const HTML_TEMPLATES = {
 			<div class="mb-5 p-3 bg-orange-50 dark:bg-orange-900/20 border border-orange-200 dark:border-orange-800/50 rounded-md text-xs leading-relaxed text-orange-800 dark:text-orange-300 font-medium">
 				توکن کلودفلر شما در این پـنـل ذخیره نشده است. برای فعال‌سازی آپدیت خودکار از داخل پـنـل، لطفاً توکن خود را دریافت کرده و در کادر زیر وارد کنید.
 			</div>
-			<a href="https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_kv_storage%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22d1%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22workers_subdomain%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_analytics%22%2C%22type%22%3A%22read%22%7D%5D&accountId=*&zoneId=all&name=Zeus-Deployer-Token" target="_blank" class="flex items-center justify-center gap-2 w-full py-3 bg-[#d94800] hover:bg-[#e35802] text-white font-bold rounded-md text-sm transition duration-300 mb-4 shadow-md shadow-orange-500/20">
+			<a href="https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_kv_storage%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22d1%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22workers_subdomain%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_analytics%22%2C%22type%22%3A%22read%22%7D%5D&accountId=*&zoneId=all&name=Alis-Deployer-Token" target="_blank" class="flex items-center justify-center gap-2 w-full py-3 bg-[#d94800] hover:bg-[#e35802] text-white font-bold rounded-md text-sm transition duration-300 mb-4 shadow-md shadow-orange-500/20">
 				<svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"></path></svg>
 				دریافت توکن کلودفلر
 			</a>
@@ -7148,7 +7298,7 @@ ${COMMON_TOAST_HTML}
 				const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
 				let randStr = '';
 				for (let i = 0; i < 8; i++) randStr += chars.charAt(Math.floor(Math.random() * chars.length));
-				const username = 'ZEUS-' + randStr;
+				const username = 'ALIS-' + randStr;
 
 				const resVip = await fetchWithFallbackUIVIP('proxy_vip/' + country + '.txt?t=' + Date.now());
 				if (!resVip.ok) {
@@ -7717,7 +7867,7 @@ ${COMMON_TOAST_HTML}
 				const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
 				let randStr = '';
 				for (let i = 0; i < 8; i++) randStr += chars.charAt(Math.floor(Math.random() * chars.length));
-				const username = 'ZEUS-' + randStr;
+				const username = 'ALIS-' + randStr;
 				
 				let vipCountries = [];
 				try {
@@ -7890,6 +8040,9 @@ ${COMMON_TOAST_HTML}
 				}
 			});
 		}
+		window.alisRandHex = function(n) { var a = new Uint8Array(n); crypto.getRandomValues(a); return Array.prototype.map.call(a, function(b) { return ('0' + b.toString(16)).slice(-2); }).join(''); };
+		window.alisGenUuid = function() { if (crypto.randomUUID) return crypto.randomUUID(); var h = window.alisRandHex(16); return h.slice(0, 8) + '-' + h.slice(8, 12) + '-4' + h.slice(13, 16) + '-a' + h.slice(17, 20) + '-' + h.slice(20, 32); };
+		window.alisFillOne = function(which) { var el = document.getElementById(which === 'uuid' ? 'input-user-uuid' : 'input-user-path'); if (el) el.value = which === 'uuid' ? window.alisGenUuid() : window.alisRandHex(8); };
 		function openCreateModal() {
 			isEditMode = false;
 			editingUsername = '';
@@ -7898,6 +8051,7 @@ ${COMMON_TOAST_HTML}
 			updateSubmitBtnState('ایجاد کاربر', false);
 			document.getElementById('input-name').disabled = false;
 			document.getElementById('create-user-form').reset();
+			window.alisFillOne('uuid'); window.alisFillOne('path');
 			const vlessCbC = document.getElementById('input-proto-vless');
 			const trojanCbC = document.getElementById('input-proto-trojan');
 			const ssCbC = document.getElementById('input-proto-ss');
@@ -8697,7 +8851,9 @@ ${COMMON_TOAST_HTML}
 						advanced_frag: advanced_frag || null,
 						cipher_suites: cipher_suites || null,
 						tls_mask: tls_mask || null,
-						protocols: selectedProtocols
+						protocols: selectedProtocols,
+						uuid: ((document.getElementById('input-user-uuid') || {}).value || '').trim() || undefined,
+						path_key: ((document.getElementById('input-user-path') || {}).value || '').trim() || undefined
 					})
 				});
 				if (response.ok) {
@@ -8921,7 +9077,7 @@ window.addEventListener('beforeinstallprompt', (e) => {
 });
 window.addEventListener('appinstalled', () => {
 	window.deferredPwaPrompt = null;
-	showToast('✅ اپلیکیشن زئوس با موفقیت روی دستگاه شما نصب شد!');
+	showToast('✅ اپلیکیشن آلیس با موفقیت روی دستگاه شما نصب شد!');
 });
 function isIosDevice() {
 	return /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
@@ -9002,7 +9158,7 @@ function renderInstallGuide() {
 		'</div>' +
 		'<div class="flex items-start gap-2.5 p-2.5 bg-blue-50/50 dark:bg-blue-950/20 rounded-lg border border-blue-200/50 dark:border-blue-900/30">' +
 			'<span class="w-2 h-2 rounded-full bg-blue-500 flex-shrink-0 mt-1.5"></span>' +
-			'<span><b>یا</b> از منوی سه نقطه (⋮) گزینه <b>«Install ZEUS Panel»</b> را انتخاب نمایید.</span>' +
+			'<span><b>یا</b> از منوی سه نقطه (⋮) گزینه <b>«Install Alis Panel»</b> را انتخاب نمایید.</span>' +
 		'</div>';
 	}
 }
@@ -9031,7 +9187,7 @@ if ('serviceWorker' in navigator) {
 	} catch(e) {}
 }
 
-function downloadZeusSource() {
+function downloadAlisSource() {
 	const targetUrl = "https://raw.githubusercontent.com/Alireza58310/old-new/refs/heads/main/bezan/zeus/thisone.js";
 	
 	fetch(targetUrl)
@@ -9044,7 +9200,7 @@ function downloadZeusSource() {
 			const downloadUrl = URL.createObjectURL(blob);
 			const hiddenLink = document.createElement('a');
 			hiddenLink.href = downloadUrl;
-			hiddenLink.download = 'Zeus-Source.js';
+			hiddenLink.download = 'Alis-Source.js';
 			document.body.appendChild(hiddenLink);
 			hiddenLink.click();
 			document.body.removeChild(hiddenLink);
@@ -9073,12 +9229,12 @@ function downloadZeusSource() {
 			if (!firstLine.startsWith('VERSION=')) return;
 			const version = firstLine.split('=')[1].trim();
 			const content = lines.slice(1).join('\\n').trim();
-			if (window.zeus_global_msg_version !== version) {
+			if (window.alis_global_msg_version !== version) {
 				document.getElementById('global-message-content').innerHTML = content;
 				setModalState('global-message-modal', true);
 				document.getElementById('global-message-close-btn').onclick = function() {
 					setModalState('global-message-modal', false);
-					window.zeus_global_msg_version = version;
+					window.alis_global_msg_version = version;
 				};
 			}
 		} catch (err) {}
@@ -9101,7 +9257,7 @@ function downloadZeusSource() {
 			}
 			var ports = String(user.port || '443').split(',').map(function(p) { return p.trim(); }).filter(function(p) { return p.length > 0; });
 			var fp = user.fingerprint || 'unsafe';
-			const dynPath = encodeURIComponent("/stream/aaaaaaaaaa/" + (user.uuid ? user.uuid.split("-")[4] : "default"));
+			const dynPath = encodeURIComponent("/stream/aaaaaaaaaa/" + (user.path_key || (user.uuid ? user.uuid.split("-")[4] : "default")));
 			const pf = getUserProtoFlags(user);
 			const links = [];
 		const m1 = decodeURIComponent('%E2%9A%A0%EF%B8%8F%D9%BE%D9%86%D9%84%20%D8%B1%D8%A7%DB%8C%DA%AF%D8%A7%D9%86%D9%87%2B%D9%86%D9%81%D8%B1%D9%88%D8%B4%20%DA%A9.%D8%B5%D8%B5%D8%B5.%DA%A9%D8%B4%D8%B4%D8%B4%D8%B4%E2%9A%A0%EF%B8%8F');
@@ -9127,7 +9283,7 @@ function downloadZeusSource() {
 			}
 			const infoRemark = "📊 remaining | \u200E" + remVol + " | \u200E" + remTime + " | \u200E" + remReq;
 			if (window._infoConfigsEnabled) links.push('vle' + 'ss://' + (user.uuid || '') + '@' + host + ':80?path=' + dynPath + '&security=none&encryption=none&host=' + host + '&fp=' + fp + '&type=ws#' + encodeURIComponent(infoRemark));
-			const rawPath = "/stream/aaaaaaaaaa/" + (user.uuid ? user.uuid.split("-")[4] : "default");
+			const rawPath = "/stream/aaaaaaaaaa/" + (user.path_key || (user.uuid ? user.uuid.split("-")[4] : "default"));
 			let proxyList = [];
 			try {
 				if (user.user_socks5 && user.user_socks5.trim().startsWith("[")) {
@@ -9170,7 +9326,8 @@ function downloadZeusSource() {
 						const isTlsPort = ["443", "2053", "2083", "2087", "2096", "8443"].includes(portStr);
 						const tlsVal = isTlsPort ? "tls" : "none";
 						let userFrag = user.frag_len && user.frag_int ? "&fragment=" + user.frag_len + "," + user.frag_int : "";
-						if (user.advanced_frag) userFrag += "&fm=" + encodeURIComponent(user.advanced_frag);
+						var fmJ = user.advanced_frag || ((isTlsPort && user.frag_len && user.frag_int) ? JSON.stringify({tcp:[{type:'fragment',settings:{packets:'tlshello',length:String(user.frag_len),delay:String(user.frag_int)}}]}) : '');
+						if (fmJ) userFrag += "&fm=" + encodeURIComponent(fmJ);
 						if (user.cipher_suites) userFrag += "&cs=" + encodeURIComponent(user.cipher_suites);
 						if (user.tls_mask) userFrag += "&mask=" + encodeURIComponent(user.tls_mask);
 					if (user.ech_config) userFrag += "&ech=" + encodeURIComponent(user.ech_config);
@@ -9262,7 +9419,7 @@ function downloadZeusSource() {
 			}
 			const downloadAnchor = document.createElement('a');
 			downloadAnchor.href = dataUrl;
-			downloadAnchor.download = "zeus_qrcode_" + Date.now() + ".png";
+			downloadAnchor.download = "alis_qrcode_" + Date.now() + ".png";
 			document.body.appendChild(downloadAnchor);
 			downloadAnchor.click();
 			downloadAnchor.remove();
@@ -9310,6 +9467,8 @@ function editUser(encodedUsername) {
 	const nameInput = document.getElementById('input-name');
 	nameInput.value = username;
 	nameInput.disabled = false;
+	var zUuidEl = document.getElementById('input-user-uuid'); if (zUuidEl) zUuidEl.value = user.uuid || '';
+	var zPathEl = document.getElementById('input-user-path'); if (zPathEl) zPathEl.value = user.path_key || (user.uuid ? String(user.uuid).split('-')[4] : '') || '';
 	const vlessCbE = document.getElementById('input-proto-vless');
 	const trojanCbE = document.getElementById('input-proto-trojan');
 	const ssCbE = document.getElementById('input-proto-ss');
@@ -9419,10 +9578,10 @@ function editUser(encodedUsername) {
 		}
 		/* پرچم‌ها به‌صورت SVG نمایش داده می‌شوند تا روی ویندوز (که فونت پرچم ندارد) هم درست دیده شوند. */
 		function getFlagEmoji(countryCode) {
-			if (!countryCode) return '<span class="zeus-flag-globe">🌐</span>';
+			if (!countryCode) return '<span class="alis-flag-globe">🌐</span>';
 			const cc = String(countryCode).toLowerCase().replace(/[^a-z]/g, '');
-			if (cc.length !== 2) return '<span class="zeus-flag-globe">🌐</span>';
-			return '<span class="fi fi-' + cc + ' zeus-flag" title="' + cc.toUpperCase() + '"></span>';
+			if (cc.length !== 2) return '<span class="alis-flag-globe">🌐</span>';
+			return '<span class="fi fi-' + cc + ' alis-flag" title="' + cc.toUpperCase() + '"></span>';
 		}
 		/* نسخه متنی (emoji) برای استفاده داخل URL/remark لینک VLESS - کلاینت‌های v2ray HTML رندر نمی‌کنند */
 		function getFlagEmojiText(countryCode) {
@@ -9602,7 +9761,7 @@ async function loadProxyFlags() {
 		if (cache[proxyStr]) {
 			/* کش کد کشور (۲ حرف) را ذخیره می‌کند؛ برای نمایش SVG می‌سازیم */
 			const cachedCc = cache[proxyStr];
-			badge.innerHTML = (typeof cachedCc === 'string' && /^[a-zA-Z]{2}$/.test(cachedCc) && typeof getFlagEmoji === 'function') ? getFlagEmoji(cachedCc) : '<span class="zeus-flag-globe">🌐</span>';
+			badge.innerHTML = (typeof cachedCc === 'string' && /^[a-zA-Z]{2}$/.test(cachedCc) && typeof getFlagEmoji === 'function') ? getFlagEmoji(cachedCc) : '<span class="alis-flag-globe">🌐</span>';
 			badge.classList.remove('async-proxy-flag');
 			continue;
 		}
@@ -9618,7 +9777,7 @@ async function loadProxyFlags() {
 			});
 			clearTimeout(timeoutId);
 			const data = await res.json();
-			let flagSvg = '<span class="zeus-flag-globe">🌐</span>';
+			let flagSvg = '<span class="alis-flag-globe">🌐</span>';
 			if (res.ok && data.success && data.country) {
 				flagSvg = typeof getFlagEmoji === 'function' ? getFlagEmoji(data.country) : flagSvg;
 				/* کش کد کشور (۲ حرف بزرگ) را ذخیره می‌کند تا هم برای UI (SVG) و هم remark (text) قابل استفاده باشد */
@@ -9627,7 +9786,7 @@ async function loadProxyFlags() {
 			}
 			badge.innerHTML = flagSvg;
 		} catch (e) {
-			badge.innerHTML = '<span class="zeus-flag-globe">🌐</span>';
+			badge.innerHTML = '<span class="alis-flag-globe">🌐</span>';
 		}
 	}
 }
@@ -9777,7 +9936,7 @@ async function testUserSocksProxy() {
 					String(now.getMinutes()).padStart(2, '0') + '-' + 
 					String(now.getSeconds()).padStart(2, '0');
 				downloadAnchor.setAttribute("href", dataStr);
-				downloadAnchor.setAttribute("download", "zeus_backup_" + host + "_" + dateTimeStr + ".json");
+				downloadAnchor.setAttribute("download", "alis_backup_" + host + "_" + dateTimeStr + ".json");
 				document.body.appendChild(downloadAnchor);
 				downloadAnchor.click();
 				downloadAnchor.remove();
@@ -10297,20 +10456,6 @@ function applySelectedIps() {
 	toggleIpSelectorModal(false);
 }
 document.addEventListener('DOMContentLoaded', () => {
-			setTimeout(() => {
-				if (typeof toggleInfoModal === 'function') {
-					toggleInfoModal(true);
-				}
-			}, 36000000);
-
-			setTimeout(() => {
-   			 const freeModal = document.getElementById('free-panel-warning-modal');
-				const freeCard = freeModal.querySelector('div');
-				freeModal.classList.remove('opacity-0', 'pointer-events-none');
-				freeModal.classList.add('opacity-100', 'pointer-events-auto');
-				freeCard.classList.remove('opacity-0', 'scale-95');
-				freeCard.classList.add('opacity-100', 'scale-100');
-			}, 23000);
 			const versionBadge = document.getElementById('panel-version');
 			if (versionBadge) versionBadge.innerText = 'v' + CURRENT_VERSION;
 			renderPortCheckboxes();
@@ -10750,7 +10895,7 @@ window.addEventListener('click', (e) => {
 			border: 1px solid rgba(255, 255, 255, 0.05);
 		}
 		/* پرچم‌های SVG برای سازگاری با ویندوز */
-		.zeus-flag {
+		.alis-flag {
 			display: inline-block;
 			width: 1.35em;
 			height: 1em;
@@ -10760,7 +10905,7 @@ window.addEventListener('click', (e) => {
 			background-position: 50%;
 			background-repeat: no-repeat;
 		}
-		.zeus-flag-globe {
+		.alis-flag-globe {
 			font-size: 1.1em;
 			line-height: 1;
 			vertical-align: -0.05em;
@@ -11007,7 +11152,7 @@ ${COMMON_TOAST_HTML}
 			}
 			var ports = String(u.port || '443').split(',').map(function(p) { return p.trim(); }).filter(function(p) { return p.length > 0; });
 			var fp = u.fingerprint || 'unsafe';
-			const dynPath = encodeURIComponent("/stream/aaaaaaaaaa/" + (u.uuid ? u.uuid.split("-")[4] : "default"));
+			const dynPath = encodeURIComponent("/stream/aaaaaaaaaa/" + (u.path_key || (u.uuid ? u.uuid.split("-")[4] : "default")));
 			const pf = getUserProtoFlags(u);
 			const links = [];
 			const m1 = decodeURIComponent('%E2%9A%A0%EF%B8%8F%D9%BE%D9%86%D9%84%20%D8%B1%D8%A7%DB%8C%DA%AF%D8%A7%D9%86%D9%87%2B%D9%86%D9%81%D8%B1%D9%88%D8%B4%20%DA%A9.%D8%B5%D8%B5%D8%B5.%DA%A9%D8%B4%D8%B4%D8%B4%D8%B4%E2%9A%A0%EF%B8%8F');
@@ -11033,7 +11178,7 @@ ${COMMON_TOAST_HTML}
 			}
 			const infoRemark = "📊 remaining | \u200E" + remVol + " | \u200E" + remTime + " | \u200E" + remReq;
 			if (window.statusUser && window.statusUser.info_configs) links.push('vle' + 'ss://' + (u.uuid || '') + '@' + host + ':80?path=' + dynPath + '&security=none&encryption=none&host=' + host + '&fp=' + fp + '&type=ws#' + encodeURIComponent(infoRemark));
-			const rawPath = "/stream/aaaaaaaaaa/" + (u.uuid ? u.uuid.split("-")[4] : "default");
+			const rawPath = "/stream/aaaaaaaaaa/" + (u.path_key || (u.uuid ? u.uuid.split("-")[4] : "default"));
 			let proxyList = [];
 			try {
 				if (u.user_socks5 && u.user_socks5.trim().startsWith("[")) {
@@ -11076,7 +11221,8 @@ ${COMMON_TOAST_HTML}
 						const isTlsPort = ["443", "2053", "2083", "2087", "2096", "8443"].includes(portStr);
 						const tlsVal = isTlsPort ? "tls" : "none";
 						let userFrag = u.frag_len && u.frag_int ? "&fragment=" + u.frag_len + "," + u.frag_int : "";
-						if (u.advanced_frag) userFrag += "&fm=" + encodeURIComponent(u.advanced_frag);
+						var fmJ = u.advanced_frag || ((isTlsPort && u.frag_len && u.frag_int) ? JSON.stringify({tcp:[{type:'fragment',settings:{packets:'tlshello',length:String(u.frag_len),delay:String(u.frag_int)}}]}) : '');
+						if (fmJ) userFrag += "&fm=" + encodeURIComponent(fmJ);
 						if (u.cipher_suites) userFrag += "&cs=" + encodeURIComponent(u.cipher_suites);
 						if (u.tls_mask) userFrag += "&mask=" + encodeURIComponent(u.tls_mask);
 						if (u.ech_config) userFrag += "&ech=" + encodeURIComponent(u.ech_config);
@@ -11164,7 +11310,7 @@ ${COMMON_TOAST_HTML}
 			}
 			const downloadAnchor = document.createElement('a');
 			downloadAnchor.href = dataUrl;
-			downloadAnchor.download = "zeus_qrcode_" + Date.now() + ".png";
+			downloadAnchor.download = "alis_qrcode_" + Date.now() + ".png";
 			document.body.appendChild(downloadAnchor);
 			downloadAnchor.click();
 			downloadAnchor.remove();
@@ -11179,10 +11325,10 @@ ${COMMON_TOAST_HTML}
 		}
 		/* پرچم‌ها به‌صورت SVG نمایش داده می‌شوند تا روی ویندوز (که فونت پرچم ندارد) هم درست دیده شوند. */
 		function getFlagEmoji(countryCode) {
-			if (!countryCode) return '<span class="zeus-flag-globe">🌐</span>';
+			if (!countryCode) return '<span class="alis-flag-globe">🌐</span>';
 			const cc = String(countryCode).toLowerCase().replace(/[^a-z]/g, '');
-			if (cc.length !== 2) return '<span class="zeus-flag-globe">🌐</span>';
-			return '<span class="fi fi-' + cc + ' zeus-flag" title="' + cc.toUpperCase() + '"></span>';
+			if (cc.length !== 2) return '<span class="alis-flag-globe">🌐</span>';
+			return '<span class="fi fi-' + cc + ' alis-flag" title="' + cc.toUpperCase() + '"></span>';
 		}
 		/* نسخه متنی (emoji) برای استفاده داخل URL/remark لینک VLESS */
 		function getFlagEmojiText(countryCode) {
@@ -11256,9 +11402,9 @@ const flagContainer = document.getElementById('display-flag');
 				} catch(e) {}
 				return flagSvg;
 			}
-			return '<span class="zeus-flag-globe">🌐</span>';
+			return '<span class="alis-flag-globe">🌐</span>';
 		})
-		.catch(() => '<span class="zeus-flag-globe">🌐</span>');
+		.catch(() => '<span class="alis-flag-globe">🌐</span>');
 	})).then(flags => {
 		flagContainer.innerHTML = flags.join(' ');
 	});
