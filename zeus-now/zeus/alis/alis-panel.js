@@ -265,6 +265,22 @@ function getUserProtocols(user) {
 	const vless = t.includes("vl" + "e" + "ss") || !trojan;
 	return { vless, trojan, ss: false };
 }
+function normPrefix(p) {
+	p = String(p || "").trim().replace(/^\/+|\/+$/g, "");
+	return p ? "/" + p : "";
+}
+// مسیر اتصال: <پیشوند اینباند>/<کلید کاربر>/ib<شناسه>[/loc-N]  (قدیمی: /stream/<x>/<کلید کاربر>[/loc-N])
+function parseConnPath(pathname) {
+	const segs = String(pathname || "").split("/").filter(Boolean);
+	const ibIdx = segs.findIndex((x) => /^ib\d+$/.test(x));
+	if (ibIdx >= 1) return { ibId: parseInt(segs[ibIdx].slice(2), 10) || 0, userKey: segs[ibIdx - 1].toLowerCase(), prefix: normPrefix(segs.slice(0, ibIdx - 1).join("/")) };
+	if (segs[0] === "stream" && segs.length >= 3) return { ibId: 0, userKey: segs[2].toLowerCase(), prefix: "/stream/" + segs[1] };
+	return { ibId: 0, userKey: "", prefix: "" };
+}
+function validUsername(n) {
+	const t = String(n === null || n === undefined ? "" : n);
+	return t.length > 0 && Array.from(t).length <= 64 && t === t.trim() && !/[\u0000-\u001f\u007f\/\\?#%]/.test(t);
+}
 function getUserPathKey(user) {
 	const k = user && user.path_key ? String(user.path_key) : "";
 	if (k) return k;
@@ -288,7 +304,7 @@ const INBOUND_CACHE_TTL = 8000;
 const INBOUND_FIELDS = [
 	"connection_type", "tls", "port", "ips", "fingerprint", "frag_len", "frag_int", "advanced_frag", "cipher_suites",
 	"tls_mask", "ech_config", "block_porn", "block_ads", "user_ipv6_enabled", "enable_direct", "user_socks5",
-	"user_proxy_iata", "auto_rotate_user_proxy",
+	"user_proxy_iata", "ws_path", "ws_host", "sni", "address", "alpn", "pin_sha256", "verify_name", "sockopt",
 ];
 const VALID_FINGERPRINTS = ["chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized", "unsafe"];
 // "*" = همه‌ی اینباندهای فعال، آرایه = فقط همون‌ها، خالی = هیچ‌کدوم
@@ -336,6 +352,7 @@ async function listUserInbounds(env, user) {
 	} catch (e) {}
 	const assigned = parseAssignedInbounds(user.inbound_ids);
 	let list = assigned === "*" ? rows : rows.filter((r) => assigned.includes(r.id));
+	list = list.filter((r) => !r.exclude_sub);
 	const max = parseInt(user.max_inbounds) || 0;
 	if (max > 0) list = list.slice(0, max);
 	return list;
@@ -343,9 +360,10 @@ async function listUserInbounds(env, user) {
 // مسیر اتصال: /stream/<پیشوند>/<کلید کاربر>[/ib<شناسه اینباند>][/loc-N]
 async function resolveInboundForConn(env, user, request) {
 	let ibId = 0;
+	let pp = null;
 	try {
-		const m = new URL(request.url).pathname.match(/\/ib(\d+)(?:\/|$)/);
-		if (m) ibId = parseInt(m[1], 10) || 0;
+		pp = parseConnPath(new URL(request.url).pathname);
+		ibId = pp.ibId;
 	} catch (e) {}
 	if (!ibId) {
 		// کاربرهای جدید (که رمز دارن) فقط از مسیر اینباند وصل می‌شن؛ لینک قدیمیِ بدون /ib فقط برای کاربرهای مهاجرت‌شده کار می‌کنه
@@ -357,6 +375,8 @@ async function resolveInboundForConn(env, user, request) {
 		ib = await getCachedInbound(env, ibId);
 	} catch (e) {}
 	if (!ib || ib.is_active === 0) return { eff: user, ibId, denied: true };
+	// پیشوند مسیر باید همون Path اینباند باشه (یا پیشوند قدیمیِ /stream/x برای لینک‌های ساب‌های قبلی)
+	if (pp && !(pp.prefix === normPrefix(ib.ws_path) || /^\/stream\/[^\/]+$/.test(pp.prefix))) return { eff: user, ibId, denied: true };
 	if (user.inbound_ids !== null && user.inbound_ids !== undefined && !userHasInboundIds(user.inbound_ids, ibId)) {
 		return { eff: user, ibId, denied: true };
 	}
@@ -419,7 +439,7 @@ function normalizeInboundBody(b) {
 	const flag = (x) => (x === true || x === 1 || x === "1" || x === "true" ? 1 : 0);
 	if (b.name !== undefined) {
 		const n = String(b.name || "").trim();
-		if (!n || n.length > 40) return bad("نام اینباند باید بین ۱ تا ۴۰ کاراکتر باشد");
+		if (!n || Array.from(n).length > 60) return bad("نام اینباند باید بین ۱ تا ۶۰ کاراکتر باشد");
 		v.name = n;
 	}
 	if (b.is_active !== undefined) v.is_active = flag(b.is_active);
@@ -474,7 +494,7 @@ function normalizeInboundBody(b) {
 		if (x && (x.length > 300 || /[\s"'<>\\]/.test(x))) return bad("ECH نامعتبره");
 		v.ech_config = x || null;
 	}
-	for (const f of ["block_porn", "block_ads", "user_ipv6_enabled", "enable_direct", "auto_rotate_user_proxy", "auto_rotate_ip"]) {
+	for (const f of ["block_porn", "block_ads", "user_ipv6_enabled", "enable_direct", "auto_rotate_ip", "exclude_sub"]) {
 		if (b[f] !== undefined) v[f] = flag(b[f]);
 	}
 	if (b.user_socks5 !== undefined) {
@@ -487,10 +507,41 @@ function normalizeInboundBody(b) {
 		if (x && !/^[A-Za-z]{1,8}$/.test(x)) return bad("کد کشور نامعتبره");
 		v.user_proxy_iata = x || null;
 	}
+	const hostOk = (x) => !x || /^[A-Za-z0-9.:\-\[\]]{1,253}$/.test(x);
+	for (const [k, label] of [["ws_host", "Host"], ["sni", "SNI"], ["address", "Address"], ["verify_name", "Verify Peer Cert By Name"]]) {
+		if (b[k] === undefined) continue;
+		const x = String(b[k] === null ? "" : b[k]).trim();
+		if (!hostOk(x)) return bad(label + " نامعتبره (فقط دامنه یا آی‌پی)");
+		v[k] = x || null;
+	}
+	if (b.ws_path !== undefined) {
+		const x = String(b.ws_path === null ? "" : b.ws_path).trim();
+		if (x && !/^\/?[A-Za-z0-9._~\-\/]{1,80}$/.test(x)) return bad("Path نامعتبره (فقط حروف انگلیسی، عدد و - _ . /)");
+		const np = normPrefix(x);
+		if (np.split("/").some((sg) => /^ib\d+$/.test(sg) || sg === "..")) return bad("Path نامعتبره");
+		v.ws_path = np || null;
+	}
+	if (b.alpn !== undefined) {
+		const x = String(b.alpn === null ? "" : b.alpn).replace(/\s+/g, "");
+		if (x && !x.split(",").every((t) => ["h3", "h2", "http/1.1"].includes(t))) return bad("ALPN فقط می‌تونه h3 ، h2 و http/1.1 باشه");
+		v.alpn = x || null;
+	}
+	if (b.pin_sha256 !== undefined) {
+		const x = String(b.pin_sha256 === null ? "" : b.pin_sha256).replace(/\s+/g, "");
+		if (x && !/^[0-9a-fA-F]{64}(,[0-9a-fA-F]{64})*$/.test(x)) return bad("Pinned Peer Cert SHA-256 باید هش ۶۴ رقمی hex باشه (چندتا با کاما)");
+		v.pin_sha256 = x || null;
+	}
+	if (b.sockopt !== undefined) {
+		let o = b.sockopt;
+		if (typeof o === "string") { try { o = JSON.parse(o); } catch (e) { o = null; } }
+		if (o && typeof o === "object" && (o.tfo || o.mptcp || parseInt(o.mark, 10) > 0)) v.sockopt = JSON.stringify({ tfo: o.tfo ? 1 : 0, mptcp: o.mptcp ? 1 : 0, mark: Math.max(0, parseInt(o.mark, 10) || 0) });
+		else v.sockopt = null;
+	}
 	if (b.rotate_time !== undefined) v.rotate_time = Math.max(0, parseInt(b.rotate_time, 10) || 0);
 	if (b.ip_operator !== undefined) v.ip_operator = String(b.ip_operator || "all").slice(0, 60);
 	if (b.ip_count !== undefined) v.ip_count = Math.min(500, Math.max(1, parseInt(b.ip_count, 10) || 15));
 	if (b.sort_order !== undefined) v.sort_order = parseInt(b.sort_order, 10) || 0;
+	if (b.auto_rotate_user_proxy !== undefined) v.auto_rotate_user_proxy = 0;
 	return { v };
 }
 function normalizeConnectionType(protocols, connectionType, fallback) {
@@ -554,6 +605,7 @@ async function checkAutoResets(env, ctx) {
 		if (ctx) ctx.waitUntil(cache.put(cacheReq, new Response("1", { headers: { "Cache-Control": "max-age=3600" } })));
 		const todayUtc = Math.floor(now / 86400000) * 86400000;
 		await env.DB.prepare(`UPDATE users SET used_gb = 0, is_active = 1, last_reset_vol_time = ? WHERE auto_reset_vol_days > 0 AND ? >= (last_reset_vol_time + (auto_reset_vol_days * 86400000))`).bind(todayUtc, todayUtc).run();
+		await env.DB.prepare("UPDATE users SET created_at = CURRENT_TIMESTAMP, first_connection_time = NULL, used_gb = 0, used_req = 0, is_active = 1 WHERE auto_renew = 1 AND expiry_days > 0 AND ? >= (COALESCE(first_connection_time, CAST(strftime('%s', created_at) AS INTEGER) * 1000) + expiry_days * 86400000)").bind(now).run();
 		await env.DB.prepare(`UPDATE users SET used_req = 0, is_active = 1, last_reset_req_time = ? WHERE auto_reset_req_days > 0 AND ? >= (last_reset_req_time + (auto_reset_req_days * 86400000))`).bind(todayUtc, todayUtc).run();
 	} catch (e) {}
 }
@@ -633,194 +685,6 @@ async function checkAutoRotates(env, ctx) {
 }
 let cachedVipCountries = [];
 let lastVipCountriesFetch = 0;
-async function replaceBrokenProxy(username, env, oldProxy, ibId = 0) {
-	try {
-		if (GLOBAL_WRITE_LOCK.get(username + "_proxy_rotate" + ibId)) return;
-		GLOBAL_WRITE_LOCK.set(username + "_proxy_rotate" + ibId, true);
-		const user = ibId ? await env.DB.prepare("SELECT id, user_socks5, auto_rotate_user_proxy FROM inbounds WHERE id = ?").bind(ibId).first() : await env.DB.prepare("SELECT id, user_socks5, auto_rotate_user_proxy FROM users WHERE username = ?").bind(username).first();
-		if (!user || user.auto_rotate_user_proxy !== 1 || !user.user_socks5) {
-			GLOBAL_WRITE_LOCK.delete(username + "_proxy_rotate" + ibId);
-			return;
-		}
-		let proxyList = [];
-		let isArrayMode = false;
-		try {
-			if (user.user_socks5.trim().startsWith("[")) {
-				proxyList = JSON.parse(user.user_socks5);
-				isArrayMode = true;
-			} else {
-				proxyList = [user.user_socks5];
-			}
-		} catch (e) {
-			proxyList = [user.user_socks5];
-		}
-		let matchIndex = -1;
-		for (let i = 0; i < proxyList.length; i++) {
-			let itemStr = typeof proxyList[i] === "object" && proxyList[i] !== null ? proxyList[i].proxy : proxyList[i];
-			if (itemStr === oldProxy) {
-				matchIndex = i;
-				break;
-			}
-		}
-		if (matchIndex === -1) {
-			GLOBAL_WRITE_LOCK.delete(username + "_proxy_rotate" + ibId);
-			return;
-		}
-		let countryCode = typeof proxyList[matchIndex] === "object" && proxyList[matchIndex] !== null && proxyList[matchIndex].country ? proxyList[matchIndex].country : "all";
-		try {
-			const payload = new TextEncoder().encode("GET /json/?fields=countryCode HTTP/1.1\r\nHost: ip-api.com\r\nConnection: close\r\n\r\n");
-			const s = await connectProxy(oldProxy, "ip-api.com", 80, payload);
-			const reader = s.readable.getReader();
-			let resStr = "";
-			const dec = new TextDecoder();
-			const timeoutId = setTimeout(() => {
-				try {
-					s.close();
-				} catch (e) {}
-			}, 2000);
-			try {
-				while (true) {
-					const res = await reader.read();
-					if (res.done || !res.value) break;
-					resStr += dec.decode(res.value, { stream: true });
-					if (resStr.includes("countryCode")) break;
-				}
-			} finally {
-				clearTimeout(timeoutId);
-				try {
-					s.close();
-				} catch (e) {}
-			}
-			const jsonMatch = resStr.match(/\x7B[^\x7D]*"countryCode"\s*:\s*"([^"]+)"[^\x7D]*\x7D/);
-			if (jsonMatch && jsonMatch[1]) countryCode = jsonMatch[1];
-		} catch (e) {}
-		if (countryCode === "all") {
-			try {
-				let remain = oldProxy.replace(/^(socks4|socks5|socks|http|https):\/\//i, "");
-				if (remain.includes("@")) remain = remain.substring(remain.lastIndexOf("@") + 1);
-				if (remain.startsWith("[")) remain = remain.substring(1, remain.indexOf("]"));
-				else if (remain.includes(":")) remain = remain.substring(0, remain.lastIndexOf(":"));
-				const geoRes = await fetch(`http://ip-api.com/json/${remain}?fields=countryCode`);
-				const geoData = await geoRes.json();
-				if (geoData && geoData.countryCode) countryCode = geoData.countryCode;
-			} catch (e) {}
-		}
-		let newProxy = null;
-		const upperCountry = countryCode.toUpperCase();
-		const sources = [];
-		const isOldProxyVIP = oldProxy.includes("@");
-		if (cachedVipCountries.length === 0 || Date.now() - lastVipCountriesFetch > 3600000) {
-			try {
-				const ghRes = await fetchWithFallbackVIP("vip-list", {
-					headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36" },
-				});
-				if (ghRes.ok) {
-					const files = await ghRes.json();
-					cachedVipCountries = files.filter((f) => f.name.endsWith(".txt")).map((f) => f.name.replace(".txt", "").toUpperCase());
-					lastVipCountriesFetch = Date.now();
-				}
-			} catch (e) {}
-		}
-		let fallbackVIPs = cachedVipCountries.length > 0 ? [...cachedVipCountries] : ["DE", "US", "GB", "NL", "FR", "TR"];
-		for (let i = fallbackVIPs.length - 1; i > 0; i--) {
-			const j = Math.floor(Math.random() * (i + 1));
-			[fallbackVIPs[i], fallbackVIPs[j]] = [fallbackVIPs[j], fallbackVIPs[i]];
-		}
-		if (upperCountry !== "ALL" && upperCountry !== "UN") {
-			sources.push({ url: `proxy_vip/${upperCountry}.txt`, type: "repo" });
-		}
-		for (const fc of fallbackVIPs) {
-			if (fc !== upperCountry) {
-				sources.push({ url: `proxy_vip/${fc}.txt`, type: "repo" });
-			}
-		}
-		if (!isOldProxyVIP) {
-			if (upperCountry !== "ALL" && upperCountry !== "UN") {
-				sources.push({ url: `proxy/${upperCountry}.txt`, type: "repo" });
-			}
-			sources.push({ url: `proxy/ALL.txt`, type: "repo" });
-		}
-		for (const src of sources) {
-			try {
-				const res = src.url.startsWith("proxy_vip/") ? await fetchWithFallbackVIP(src.url) : await fetchWithFallback(src.url);
-				if (!res.ok) continue;
-				const text = await res.text();
-				const lines = text
-					.split("\n")
-					.map((l) => l.trim())
-					.filter((l) => l.length > 5);
-				if (lines.length > 0) {
-					for (let i = lines.length - 1; i > 0; i--) {
-						const j = Math.floor(Math.random() * (i + 1));
-						[lines[i], lines[j]] = [lines[j], lines[i]];
-					}
-					const testBatch = lines.slice(0, 3).flatMap((line) => {
-						if (line.match(/^(socks4|socks5|socks|http|https|tg):\/\//i) || line.includes("t.me/socks")) {
-							return [line];
-						}
-						if (src.type === "socks5") return [`socks5://${line}`];
-						if (src.type === "http") return [`http://${line}`];
-						return [`socks5://${line}`, `http://${line}`];
-					});
-					try {
-						newProxy = await Promise.any(
-							testBatch.map((p) => {
-								return new Promise(async (resolve, reject) => {
-									let sock = null;
-									const timeoutId = setTimeout(() => {
-										try {
-											sock && sock.close();
-										} catch (e) {}
-										reject(new Error("timeout"));
-									}, 3000);
-									try {
-										const payload = TEXT_ENCODER.encode("GET / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n");
-										sock = await connectProxy(p, "1.1.1.1", 80, payload);
-										const reader = sock.readable.getReader();
-										const res = await reader.read();
-										clearTimeout(timeoutId);
-										try {
-											sock.close();
-										} catch (e) {}
-										if (res.done || !res.value) reject(new Error("empty"));
-										else resolve(p);
-									} catch (e) {
-										clearTimeout(timeoutId);
-										try {
-											sock && sock.close();
-										} catch (err) {}
-										reject(e);
-									}
-								});
-							}),
-						);
-					} catch (e) {
-						continue;
-					}
-					if (newProxy) {
-						break;
-					}
-				}
-			} catch (e) {}
-		}
-		if (newProxy) {
-			let finalProxyVal = newProxy;
-			if (isArrayMode) {
-				if (typeof proxyList[matchIndex] === "object" && proxyList[matchIndex] !== null) {
-					proxyList[matchIndex].proxy = newProxy;
-				} else {
-					proxyList[matchIndex] = newProxy;
-				}
-				finalProxyVal = JSON.stringify(proxyList);
-			}
-			await env.DB.prepare(ibId ? "UPDATE inbounds SET user_socks5 = ? WHERE id = ?" : "UPDATE users SET user_socks5 = ? WHERE id = ?").bind(finalProxyVal, user.id).run();
-			if (ibId) INBOUND_CACHE.clear();
-		}
-	} catch (e) {
-	} finally {
-		GLOBAL_WRITE_LOCK.delete(username + "_proxy_rotate" + ibId);
-	}
-}
 export default {
 	async fetch(request, env, ctx) {
 		if (!env.DB) {
@@ -841,7 +705,7 @@ export default {
 				return await Router.handleWebSocket(request, env, ctx);
 			}
 			if (Router.isSubscriptionPath(url.pathname)) {
-				return await Router.handleSubscription(url, env);
+				return await Router.handleSubscription(url, env, request);
 			}
 			if (url.pathname === "/icon.svg" || url.pathname === "/favicon.ico" || url.pathname === "/icon.png" || url.pathname === "/apple-touch-icon.png") {
 				return new Response(ALIS_ICON_SVG, {
@@ -921,7 +785,7 @@ const Router = {
 			return new Response("Internal Server Error", { status: 500 });
 		}
 	},
-	async handleSubscription(url, env) {
+	async handleSubscription(url, env, request) {
 		const isSingbox = url.pathname.startsWith("/singbox/");
 		const isSubPath = url.pathname.startsWith("/sub/");
 		const offset = isSingbox ? 9 : isSubPath ? 5 : 6;
@@ -935,6 +799,21 @@ const Router = {
 			try {
 				await env.DB.prepare("UPDATE users SET used_req = used_req + 1 WHERE username = ?").bind(user.username).run();
 			} catch (e) {}
+			if (user.hwid_limit > 0 && request) {
+				const hw = (request.headers.get("x-hwid") || request.headers.get("x-device-id") || "").trim().slice(0, 128);
+				if (hw) {
+					try {
+						const ex = await env.DB.prepare("SELECT id FROM user_hwids WHERE username = ? AND hwid = ?").bind(user.username, hw).first();
+						if (ex) {
+							await env.DB.prepare("UPDATE user_hwids SET last_seen = ? WHERE id = ?").bind(Date.now(), ex.id).run();
+						} else {
+							const c = await env.DB.prepare("SELECT COUNT(*) AS c FROM user_hwids WHERE username = ?").bind(user.username).first();
+							if ((c ? c.c : 0) >= user.hwid_limit) return new Response("Device limit reached", { status: 403 });
+							await env.DB.prepare("INSERT INTO user_hwids (username, hwid, ua, first_seen, last_seen) VALUES (?, ?, ?, ?, ?)").bind(user.username, hw, (request.headers.get("user-agent") || "").slice(0, 200), Date.now(), Date.now()).run();
+						}
+					} catch (e) {}
+				}
+			}
 			const inbounds = await listUserInbounds(env, user);
 			if (isSingbox) {
 				return await SubscriptionService.generateSingbox(user, host, inbounds);
@@ -1183,39 +1062,6 @@ const Router = {
 				headers: { "Content-Type": "application/json; charset=utf-8" },
 			});
 		}
-		if (url.pathname === "/api/auto-update-setup" && request.method === "POST") {
-			const body = await readJsonBody(request);
-			if (body.action === "check") {
-				const dbTokenRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'cf_token'").first();
-				const hasToken = !!env.CF_API_TOKEN || !!(dbTokenRow && dbTokenRow.value);
-				const autoUpdateRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'auto_update'").first();
-				const isAutoUpdateEnabled = autoUpdateRow ? autoUpdateRow.value === "1" : false;
-				return new Response(JSON.stringify({ has_token: hasToken, auto_update: isAutoUpdateEnabled }), { headers: { "Content-Type": "application/json" } });
-			}
-			if (body.action === "enable") {
-				const dbTokenRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'cf_token'").first();
-				let token = body.token || env.CF_API_TOKEN || (dbTokenRow ? dbTokenRow.value : null);
-				if (!token) return new Response(JSON.stringify({ error: "TOKEN_MISSING" }), { status: 400, headers: { "Content-Type": "application/json" } });
-				try {
-					const cfRes = await fetch("https://api.cloudflare.com/client/v4/user/tokens/verify", {
-						headers: { Authorization: "Bearer " + token },
-					});
-					const cfData = await cfRes.json();
-					if (!cfRes.ok || !cfData.success) {
-						return new Response(JSON.stringify({ error: "INVALID_TOKEN" }), { status: 400, headers: { "Content-Type": "application/json" } });
-					}
-					await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('cf_token', ?)").bind(token).run();
-					await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('auto_update', '1')").run();
-					return new Response(JSON.stringify({ success: true }), { headers: { "Content-Type": "application/json" } });
-				} catch (e) {
-					return new Response(JSON.stringify({ error: "خطا در بررسی توکن با کلودفلر" }), { status: 500, headers: { "Content-Type": "application/json" } });
-				}
-			}
-			if (body.action === "disable") {
-				await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('auto_update', '0')").run();
-				return new Response(JSON.stringify({ success: true }), { headers: { "Content-Type": "application/json" } });
-			}
-		}
 		if (url.pathname === "/api/restart-core" && request.method === "POST") {
 			try {
 				GLOBAL_TRAFFIC_CACHE.clear();
@@ -1231,84 +1077,6 @@ const Router = {
 				return new Response(JSON.stringify({ success: true }), { headers: { "Content-Type": "application/json" } });
 			} catch (err) {
 				return new Response(JSON.stringify({ error: err.message }), { status: 500, headers: { "Content-Type": "application/json" } });
-			}
-		}
-		if (url.pathname === "/api/update-panel" && request.method === "POST") {
-			const body = await request.json().catch(() => ({}));
-			const dbTokenRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'cf_token'").first();
-			let currentToken = env.CF_API_TOKEN || (dbTokenRow ? dbTokenRow.value : null) || body.cf_token || null;
-			let currentAccountId = env.CF_ACCOUNT_ID;
-			if (!currentToken) {
-				return new Response(JSON.stringify({ error: "TOKEN_REQUIRED" }), { status: 400, headers: { "Content-Type": "application/json" } });
-			}
-			try {
-				const cfHeaders = {
-					Authorization: "Bearer " + currentToken,
-					"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AlisPanel/1.0",
-				};
-				if (!currentAccountId) {
-					const accRes = await fetch("https://api.cloudflare.com/client/v4/accounts", { headers: cfHeaders });
-					if (!accRes.ok) throw new Error("کلودفلر درخواست اکانت را رد کرد (وضعیت: " + accRes.status + ")");
-					const accData = await accRes.json().catch(() => ({}));
-					if (!accData.success || !accData.result || accData.result.length === 0) throw new Error("توکن نامعتبر است یا اکانتی یافت نشد.");
-					currentAccountId = accData.result[0].id;
-				}
-				const githubRes = await fetchWithFallback("thisone.js?t=" + Date.now(), {
-					headers: {
-						"User-Agent": "Mozilla/5.0",
-						"Cache-Control": "no-cache",
-					},
-				});
-				if (!githubRes.ok) throw new Error("خطا در دریافت سورس جدید از گیت‌هاب (وضعیت: " + githubRes.status + ")");
-				const newCode = await githubRes.text();
-				const scriptName = env.WORKER_NAME || url.hostname.split(".")[0];
-				const bindingsRes = await fetch(`https://api.cloudflare.com/client/v4/accounts/${currentAccountId}/workers/scripts/${scriptName}/bindings`, {
-					headers: cfHeaders,
-				});
-				if (!bindingsRes.ok) throw new Error("عدم دسترسی به تنظیمات ورکر. کلودفلر خطا داد (وضعیت: " + bindingsRes.status + ")");
-				const bindingsData = await bindingsRes.json().catch(() => ({}));
-				if (!bindingsData.success) throw new Error("توکن فاقد دسترسی ویرایش ورکر است.");
-				const newBindings = [];
-				for (const b of bindingsData.result || []) {
-					if (b.name === "CF_API_TOKEN" || b.name === "CF_ACCOUNT_ID") continue;
-					if (b.type === "d1") {
-						newBindings.push({ type: "d1", name: b.name, id: b.database_id || b.id });
-					} else if (b.type === "kv_namespace") {
-						newBindings.push({ type: "kv_namespace", name: b.name, namespace_id: b.namespace_id || b.id });
-					} else if (b.type === "plain_text") {
-						newBindings.push({ type: "plain_text", name: b.name, text: b.text || "" });
-					} else if (b.type !== "secret_text") {
-						newBindings.push(b);
-					}
-				}
-				newBindings.push({ type: "secret_text", name: "CF_API_TOKEN", text: currentToken });
-				newBindings.push({ type: "secret_text", name: "CF_ACCOUNT_ID", text: currentAccountId });
-				const metadata = {
-					main_module: "alis.js",
-					compatibility_date: "2026-07-10",
-					compatibility_flags: ["nodejs_compat"],
-					bindings: newBindings,
-				};
-				const formData = new FormData();
-				formData.append("metadata", new Blob([JSON.stringify(metadata)], { type: "application/json" }), "metadata.json");
-				formData.append("alis.js", new Blob([newCode], { type: "application/javascript+module" }), "alis.js");
-				const deployRes = await fetch(`https://api.cloudflare.com/client/v4/accounts/${currentAccountId}/workers/scripts/${scriptName}`, {
-					method: "PUT",
-					headers: cfHeaders,
-					body: formData,
-				});
-				if (!deployRes.ok) {
-					const errText = await deployRes.text().catch(() => "");
-					throw new Error("خطای کلودفلر هنگام دیپلوی (" + deployRes.status + "): " + errText.substring(0, 150));
-				}
-				const deployData = await deployRes.json().catch(() => ({}));
-				if (!deployData.success) {
-					const cfError = deployData.errors && deployData.errors.length > 0 ? deployData.errors[0].message : "خطا در اعمال آپدیت.";
-					throw new Error(cfError);
-				}
-				return new Response(JSON.stringify({ success: true }), { headers: { "Content-Type": "application/json" } });
-			} catch (err) {
-				return new Response(JSON.stringify({ error: err.message }), { status: 400, headers: { "Content-Type": "application/json" } });
 			}
 		}
 		if (url.pathname === "/api/change-password" && request.method === "POST") {
@@ -1546,7 +1314,7 @@ const Router = {
 				if (request.method === "POST") {
 					const body = await readJsonBody(request);
 					if (body.name === undefined || !String(body.name).trim()) return J({ error: "نام اینباند اجباری است" }, 400);
-					const full = Object.assign({ is_active: 1, protocols: ["vl" + "e" + "ss"], port: "443", fingerprint: "unsafe", frag_len: "200-3000", frag_int: "1-2", enable_direct: 1 }, body);
+					const full = Object.assign({ is_active: 1, protocols: ["vl" + "e" + "ss"], port: "443", fingerprint: "chrome", frag_len: "", frag_int: "", enable_direct: 1, user_ipv6_enabled: 1, ws_path: "/" + Array.from(crypto.getRandomValues(new Uint8Array(4))).map((x) => x.toString(16).padStart(2, "0")).join("") }, body);
 					const r = normalizeInboundBody(full);
 					if (r.error) return J({ error: r.error }, 400);
 					const v = r.v;
@@ -1594,6 +1362,8 @@ const Router = {
 							USER_REQ_CACHE.set(username, 0);
 						} else if (body.reset_action === "time") {
 							await env.DB.prepare("UPDATE users SET created_at = CURRENT_TIMESTAMP, first_connection_time = NULL, is_active = 1 WHERE username = ?").bind(username).run();
+						} else if (body.reset_action === "hwid") {
+							await env.DB.prepare("DELETE FROM user_hwids WHERE username = ?").bind(username).run();
 						} else if (body.reset_action === "sub_token") {
 							await env.DB.prepare("UPDATE users SET sub_token = lower(hex(randomblob(12))) WHERE username = ?").bind(username).run();
 						}
@@ -1608,8 +1378,9 @@ const Router = {
 					const { results: allRows } = await env.DB.prepare("SELECT username, uuid, path_key FROM users").all();
 					if (typeof body.username === "string" && body.username.trim() && body.username.trim() !== username) {
 						const nn = body.username.trim();
-						if (nn.length > 32 || !/^[a-zA-Z0-9_-]+$/.test(nn)) return J({ error: "نام کاربری جدید غیرمجاز است" }, 400);
+						if (!validUsername(nn)) return J({ error: "نام کاربری جدید غیرمجاز است (حداکثر ۶۴ کاراکتر؛ / \\ ? # % مجاز نیستن)" }, 400);
 						if ((allRows || []).some((r) => r.username.toLowerCase() === nn.toLowerCase())) return J({ error: "این نام کاربری از قبل وجود دارد" }, 400);
+						try { await env.DB.prepare("UPDATE user_hwids SET username = ? WHERE username = ?").bind(nn, username).run(); } catch (e) {}
 						for (const m of [GLOBAL_TRAFFIC_CACHE, USER_REQ_CACHE, ACTIVE_CONNECTIONS_COUNT, GLOBAL_LAST_ACTIVE_WRITE]) {
 							if (m.has(username)) { m.set(nn, m.get(username)); m.delete(username); }
 						}
@@ -1643,7 +1414,7 @@ const Router = {
 					if (typeof body.path_key === "string" && body.path_key.trim()) {
 						const w = body.path_key.trim();
 						if (w.toLowerCase() !== getUserPathKey(cur).toLowerCase()) {
-							if (!/^[0-9A-Za-z]{1,32}$/.test(w)) return J({ error: "Path فقط می‌تونه حروف انگلیسی و عدد باشه (حداکثر ۳۲ کاراکتر)" }, 400);
+							if (!/^[0-9A-Za-z]{1,32}$/.test(w) || /^ib\d+$/i.test(w)) return J({ error: "Path فقط می‌تونه حروف انگلیسی و عدد باشه (حداکثر ۳۲ کاراکتر)" }, 400);
 							if ((allRows || []).some((r) => r.username !== username && getUserPathKey(r).toLowerCase() === w.toLowerCase())) return J({ error: "این Path برای کاربر دیگه‌ای استفاده شده" }, 400);
 							set("path_key", w);
 							revoke = true;
@@ -1659,6 +1430,21 @@ const Router = {
 					if (body.auto_reset_req_days !== undefined) set("auto_reset_req_days", numOrNull(body.auto_reset_req_days, true) || 0);
 					if (body.max_inbounds !== undefined) set("max_inbounds", numOrNull(body.max_inbounds, true) || 0);
 					if (body.note !== undefined) set("note", String(body.note || "").slice(0, 300) || null);
+					if (body.group_name !== undefined) set("group_name", String(body.group_name || "").trim().slice(0, 60) || null);
+					if (body.hwid_limit !== undefined) set("hwid_limit", numOrNull(body.hwid_limit, true) || 0);
+					if (body.auto_renew !== undefined) set("auto_renew", body.auto_renew ? 1 : 0);
+					if (body.host_override !== undefined) {
+						const ho = String(body.host_override || "").trim();
+						if (ho && !/^[A-Za-z0-9.-]{1,253}$/.test(ho)) return J({ error: "Host Override نامعتبره (فقط دامنه)" }, 400);
+						set("host_override", ho || null);
+					}
+					if (typeof body.sub_token === "string" && body.sub_token.trim() && body.sub_token.trim() !== cur.sub_token) {
+						const st = body.sub_token.trim();
+						if (!/^[A-Za-z0-9_-]{4,64}$/.test(st)) return J({ error: "Subscription ID فقط حروف انگلیسی، عدد، - و _ (۴ تا ۶۴ کاراکتر)" }, 400);
+						const dupTok = await env.DB.prepare("SELECT username FROM users WHERE sub_token = ? AND username != ?").bind(st, username).first();
+						if (dupTok) return J({ error: "این Subscription ID برای کاربر دیگه‌ای استفاده شده" }, 400);
+						set("sub_token", st);
+					}
 					if (body.is_active !== undefined) {
 						const a = body.is_active ? 1 : 0;
 						set("is_active", a);
@@ -1685,6 +1471,7 @@ const Router = {
 				if (request.method === "DELETE") {
 					const delRow = await env.DB.prepare("SELECT uuid FROM users WHERE username = ?").bind(username).first();
 					await env.DB.prepare("DELETE FROM users WHERE username = ?").bind(username).run();
+					try { await env.DB.prepare("DELETE FROM user_hwids WHERE username = ?").bind(username).run(); } catch (e) {}
 					revokeUserSessions([delRow && delRow.uuid], [username]);
 					return J({ success: true });
 				}
@@ -1695,6 +1482,11 @@ const Router = {
 					} catch (e) {}
 					try {
 						const { results } = await env.DB.prepare("SELECT * FROM users ORDER BY id DESC").all();
+						let hwCounts = {};
+						try {
+							const hw = await env.DB.prepare("SELECT username, COUNT(*) AS c FROM user_hwids GROUP BY username").all();
+							for (const r of hw.results || []) hwCounts[r.username] = r.c;
+						} catch (e) {}
 						const now = Date.now();
 						const enrichedUsers = (results || []).map((user) => {
 							const liveIpCount = (GLOBAL_ACTIVE_IPS.get(user.username) || new Map()).size;
@@ -1706,6 +1498,7 @@ const Router = {
 								used_req: (user.used_req || 0) + (USER_REQ_CACHE.get(user.username) || 0),
 								is_online: currentOnlineCount > 0 ? 1 : 0,
 								online_count: currentOnlineCount,
+								hwid_count: hwCounts[user.username] || 0,
 								inbound_mode: a === "*" ? "all" : "selected",
 								inbound_list: a === "*" ? [] : a,
 							};
@@ -1745,8 +1538,7 @@ const Router = {
 					const b = await readJsonBody(request);
 					const username = String(b.username || "").trim();
 					if (!username) return J({ error: "نام کاربری اجباری است" }, 400);
-					if (username.length > 32) return J({ error: "نام کاربری نمی‌تواند بیشتر از ۳۲ کاراکتر باشد" }, 400);
-					if (!/^[a-zA-Z0-9_-]+$/.test(username)) return J({ error: "نام کاربری غیرمجاز است (فقط حروف، اعداد، خط تیره و آندرلاین)" }, 400);
+					if (!validUsername(username)) return J({ error: "نام کاربری غیرمجاز است (حداکثر ۶۴ کاراکتر؛ / \\ ? # % مجاز نیستن)" }, 400);
 					const { results: allRows } = await env.DB.prepare("SELECT username, uuid, path_key FROM users").all();
 					if ((allRows || []).some((r) => r.username.toLowerCase() === username.toLowerCase())) return J({ error: "این نام کاربری از قبل وجود دارد" }, 400);
 					let finalUuid = typeof b.uuid === "string" && b.uuid.trim() ? b.uuid.trim().toLowerCase() : "";
@@ -1758,7 +1550,7 @@ const Router = {
 					}
 					let finalPath = typeof b.path_key === "string" ? b.path_key.trim() : "";
 					if (finalPath) {
-						if (!/^[0-9A-Za-z]{1,32}$/.test(finalPath)) return J({ error: "Path فقط می‌تونه حروف انگلیسی و عدد باشه (حداکثر ۳۲ کاراکتر)" }, 400);
+						if (!/^[0-9A-Za-z]{1,32}$/.test(finalPath) || /^ib\d+$/i.test(finalPath)) return J({ error: "Path فقط می‌تونه حروف انگلیسی و عدد باشه (حداکثر ۳۲ کاراکتر)" }, 400);
 						if ((allRows || []).some((r) => getUserPathKey(r).toLowerCase() === finalPath.toLowerCase())) return J({ error: "این Path برای کاربر دیگه‌ای استفاده شده" }, 400);
 					} else {
 						finalPath = Array.from(crypto.getRandomValues(new Uint8Array(8))).map((x) => x.toString(16).padStart(2, "0")).join("");
@@ -1773,16 +1565,23 @@ const Router = {
 					if (Array.isArray(b.inbound_ids)) inboundIds = JSON.stringify(Array.from(new Set(b.inbound_ids.map((x) => parseInt(x, 10)).filter((x) => x > 0))));
 					else if (b.inbound_ids === "none") inboundIds = "[]";
 					const numOrNull = (v, int) => { if (v === null || v === "" || v === undefined) return null; const n = int ? parseInt(v, 10) : parseFloat(v); return Number.isFinite(n) && n >= 0 ? n : null; };
+					let finalSub = typeof b.sub_token === "string" ? b.sub_token.trim() : "";
+					if (finalSub) {
+						if (!/^[A-Za-z0-9_-]{4,64}$/.test(finalSub)) return J({ error: "Subscription ID فقط حروف انگلیسی، عدد، - و _ (۴ تا ۶۴ کاراکتر)" }, 400);
+						if (await env.DB.prepare("SELECT 1 AS x FROM users WHERE sub_token = ?").bind(finalSub).first()) return J({ error: "این Subscription ID قبلاً استفاده شده" }, 400);
+					} else {
+						finalSub = Array.from(crypto.getRandomValues(new Uint8Array(12))).map((x) => x.toString(16).padStart(2, "0")).join("");
+					}
 					const ipLimit = numOrNull(b.ip_limit, true) || null;
 					const todayUtc = Math.floor(Date.now() / 86400000) * 86400000;
 					const usedGb = parseFloat(b.used_gb);
 					const usedReq = parseInt(b.used_req, 10);
 					const isActive = b.is_active === undefined ? 1 : (parseInt(b.is_active, 10) === 0 ? 0 : 1);
 					try {
-						await env.DB.prepare("INSERT INTO users (username, uuid, password, path_key, sub_token, trojan_hash, limit_gb, expiry_days, limit_req, ip_limit, max_connections, used_gb, used_req, created_at, is_active, start_on_first_connect, auto_reset_vol_days, auto_reset_req_days, last_reset_vol_time, last_reset_req_time, inbound_ids, max_inbounds, note, connection_type, tls, port, fingerprint) VALUES (?, ?, ?, ?, lower(hex(randomblob(12))), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'vl' || 'e' || 'ss', 'on', '443', 'unsafe')")
+						await env.DB.prepare("INSERT INTO users (username, uuid, password, path_key, trojan_hash, limit_gb, expiry_days, limit_req, ip_limit, max_connections, used_gb, used_req, created_at, is_active, start_on_first_connect, auto_reset_vol_days, auto_reset_req_days, last_reset_vol_time, last_reset_req_time, inbound_ids, max_inbounds, note, group_name, hwid_limit, auto_renew, host_override, sub_token, connection_type, tls, port, fingerprint) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'vl' || 'e' || 'ss', 'on', '443', 'unsafe')")
 							.bind(username, finalUuid, finalPass, finalPath, sha224Pure(finalPass), numOrNull(b.limit_gb, false) || null, numOrNull(b.expiry_days, true) || null, numOrNull(b.limit_req, true) || null, ipLimit, ipLimit,
 								!isNaN(usedGb) ? usedGb : 0, !isNaN(usedReq) ? usedReq : 0, b.created_at || new Date().toISOString(), isActive, b.start_on_first_connect ? 1 : 0,
-								numOrNull(b.auto_reset_vol_days, true) || 0, numOrNull(b.auto_reset_req_days, true) || 0, todayUtc, todayUtc, inboundIds, numOrNull(b.max_inbounds, true) || 0, String(b.note || "").slice(0, 300) || null)
+								numOrNull(b.auto_reset_vol_days, true) || 0, numOrNull(b.auto_reset_req_days, true) || 0, todayUtc, todayUtc, inboundIds, numOrNull(b.max_inbounds, true) || 0, String(b.note || "").slice(0, 300) || null, String(b.group_name || "").trim().slice(0, 60) || null, numOrNull(b.hwid_limit, true) || 0, b.auto_renew ? 1 : 0, (/^[A-Za-z0-9.-]{1,253}$/.test(String(b.host_override || "").trim()) ? String(b.host_override).trim() : null), finalSub)
 							.run();
 						return J({ success: true });
 					} catch (err) {
@@ -1790,63 +1589,6 @@ const Router = {
 					}
 				}
 			}
-		}
-		// ======================= بکاپ =======================
-		if (url.pathname === "/api/export" && request.method === "GET") {
-			const { results: ibs } = await env.DB.prepare("SELECT * FROM inbounds ORDER BY id ASC").all();
-			const { results: us } = await env.DB.prepare("SELECT * FROM users ORDER BY id ASC").all();
-			return J({ version: 2, exported_at: new Date().toISOString(), inbounds: ibs || [], users: (us || []).map((u) => { const c = { ...u }; delete c.id; return c; }) });
-		}
-		if (url.pathname === "/api/import" && request.method === "POST") {
-			const raw = await readJsonBody(request);
-			const body = Array.isArray(raw) ? { users: raw, inbounds: [] } : raw || {};
-			const inList = Array.isArray(body.inbounds) ? body.inbounds.slice(0, 500) : [];
-			const usList = Array.isArray(body.users) ? body.users.slice(0, 5000) : [];
-			const idMap = {};
-			let addedIb = 0, addedUs = 0, skipped = 0;
-			for (const ib of inList) {
-				const r = normalizeInboundBody({ ...ib, protocols: undefined, connection_type: ib.connection_type });
-				if (r.error || !r.v.name) { skipped++; continue; }
-				const keys = Object.keys(r.v);
-				try {
-					await env.DB.prepare("INSERT INTO inbounds (" + keys.join(", ") + ") VALUES (" + keys.map(() => "?").join(", ") + ")").bind(...keys.map((k) => r.v[k])).run();
-					const idRow = await env.DB.prepare("SELECT id FROM inbounds ORDER BY id DESC LIMIT 1").first();
-					if (idRow && ib.id) idMap[ib.id] = idRow.id;
-					addedIb++;
-				} catch (e) { skipped++; }
-			}
-			const { results: existing } = await env.DB.prepare("SELECT username, uuid, path_key FROM users").all();
-			const names = new Set((existing || []).map((r) => r.username.toLowerCase()));
-			const uuids = new Set((existing || []).map((r) => String(r.uuid || "").toLowerCase()));
-			const paths = new Set((existing || []).map((r) => getUserPathKey(r).toLowerCase()));
-			const cols = ["username", "uuid", "password", "path_key", "trojan_hash", "limit_gb", "expiry_days", "limit_req", "ip_limit", "max_connections", "used_gb", "used_req", "lifetime_used_gb", "created_at", "is_active", "start_on_first_connect", "first_connection_time", "auto_reset_vol_days", "auto_reset_req_days", "last_reset_vol_time", "last_reset_req_time", "inbound_ids", "max_inbounds", "note", "sub_token", "connection_type", "tls", "port", "ips", "fingerprint", "block_porn", "block_ads", "frag_len", "frag_int", "advanced_frag", "cipher_suites", "tls_mask", "ech_config", "user_proxy_iata", "user_socks5", "user_proxy_ip", "auto_rotate_ip", "rotate_time", "ip_operator", "ip_count", "last_rotate_time", "auto_rotate_user_proxy", "enable_direct", "user_ipv6_enabled"];
-			for (const u of usList) {
-				const name = String(u.username || "").trim();
-				if (!name || !/^[a-zA-Z0-9_-]{1,32}$/.test(name) || names.has(name.toLowerCase())) { skipped++; continue; }
-				const row = {};
-				for (const c of cols) if (u[c] !== undefined) row[c] = u[c];
-				row.username = name;
-				let uid = String(row.uuid || "").toLowerCase();
-				if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(uid) || uuids.has(uid)) uid = crypto.randomUUID();
-				row.uuid = uid;
-				const pk = row.path_key ? String(row.path_key) : "";
-				if (pk && (!/^[0-9A-Za-z]{1,32}$/.test(pk) || paths.has(pk.toLowerCase()))) delete row.path_key;
-				row.trojan_hash = sha224Pure(row.password || uid);
-				if (row.inbound_ids !== undefined && row.inbound_ids !== null && row.inbound_ids !== "*") {
-					const a = parseAssignedInbounds(row.inbound_ids);
-					row.inbound_ids = JSON.stringify(a.map((x) => idMap[x]).filter(Boolean));
-				}
-				row.sub_token = Array.from(crypto.getRandomValues(new Uint8Array(12))).map((x) => x.toString(16).padStart(2, "0")).join("");
-				if (row.connection_type !== undefined) row.connection_type = normalizeConnectionType(null, row.connection_type, "vl" + "e" + "ss");
-				const keys = Object.keys(row);
-				try {
-					await env.DB.prepare("INSERT INTO users (" + keys.join(", ") + ") VALUES (" + keys.map(() => "?").join(", ") + ")").bind(...keys.map((k) => row[k])).run();
-					names.add(name.toLowerCase()); uuids.add(uid); paths.add(getUserPathKey(row).toLowerCase());
-					addedUs++;
-				} catch (e) { skipped++; }
-			}
-			try { await groupLegacyUsersIntoInbounds(env.DB); } catch (e) {}
-			return J({ success: true, inbounds: addedIb, users: addedUs, skipped });
 		}
 		return new Response(JSON.stringify({ error: "Not Found" }), { status: 404, headers: { "Content-Type": "application/json" } });
 	},
@@ -1857,6 +1599,16 @@ const Router = {
 const INBOUNDS_TABLE_SQL = "CREATE TABLE IF NOT EXISTS inbounds (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, is_active INTEGER DEFAULT 1, connection_type TEXT, tls TEXT, port TEXT, ips TEXT, fingerprint TEXT DEFAULT 'unsafe', frag_len TEXT, frag_int TEXT, advanced_frag TEXT, cipher_suites TEXT, tls_mask TEXT, ech_config TEXT, block_porn INTEGER DEFAULT 0, block_ads INTEGER DEFAULT 0, user_ipv6_enabled INTEGER DEFAULT 0, enable_direct INTEGER DEFAULT 1, user_socks5 TEXT, user_proxy_iata TEXT, auto_rotate_user_proxy INTEGER DEFAULT 0, auto_rotate_ip INTEGER DEFAULT 0, rotate_time INTEGER DEFAULT 0, ip_operator TEXT DEFAULT 'all', ip_count INTEGER DEFAULT 15, last_rotate_time INTEGER DEFAULT 0, sort_order INTEGER DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP)";
 // کاربرهای قدیمی (که تنظیمات اتصال رو روی خودشون داشتن) بر اساس تنظیمات مشابه گروه‌بندی می‌شن و برای هر گروه یه اینباند ساخته می‌شه.
 // لینک‌های قدیمی کاربرها (بدون /ib) همچنان با تنظیمات خودشون کار می‌کنن.
+async function ensureInboundColumns(db) {
+	const cols = [["ws_path", "TEXT"], ["ws_host", "TEXT"], ["sni", "TEXT"], ["address", "TEXT"], ["alpn", "TEXT"], ["pin_sha256", "TEXT"], ["verify_name", "TEXT"], ["sockopt", "TEXT"], ["exclude_sub", "INTEGER DEFAULT 0"]];
+	const r = await db.prepare("PRAGMA table_info(inbounds)").all();
+	const have = new Set(((r && r.results) || []).map((x) => x.name));
+	for (const [n, d] of cols) {
+		if (!have.has(n)) {
+			try { await db.prepare("ALTER TABLE inbounds ADD COLUMN " + n + " " + d).run(); } catch (e) {}
+		}
+	}
+}
 async function groupLegacyUsersIntoInbounds(db) {
 	const { results: legacy } = await db.prepare("SELECT * FROM users WHERE inbound_ids IS NULL").all();
 	if (!legacy || legacy.length === 0) return 0;
@@ -1897,7 +1649,7 @@ async function groupLegacyUsersIntoInbounds(db) {
 let schemaEnsured = false;
 let schemaPromise = null;
 let schemaStartedAt = 0;
-const SCHEMA_VERSION = "5";
+const SCHEMA_VERSION = "6";
 let cachedPanelPassword = null;
 const DbService = {
 	async ensureSchema(db) {
@@ -1966,6 +1718,10 @@ const DbService = {
 					{ name: "max_inbounds", def: "INTEGER DEFAULT 0" },
 					{ name: "sub_token", def: "TEXT DEFAULT NULL" },
 					{ name: "note", def: "TEXT DEFAULT NULL" },
+					{ name: "group_name", def: "TEXT DEFAULT NULL" },
+					{ name: "hwid_limit", def: "INTEGER DEFAULT 0" },
+					{ name: "auto_renew", def: "INTEGER DEFAULT 0" },
+					{ name: "host_override", def: "TEXT DEFAULT NULL" },
 				];
 				const stmts = [];
 				for (const col of colsToAdd) {
@@ -1981,10 +1737,19 @@ const DbService = {
 				await db.prepare(INBOUNDS_TABLE_SQL).run();
 			} catch (e) {}
 			try {
+				await ensureInboundColumns(db);
+			} catch (e) {}
+			try {
+				await db.prepare("CREATE TABLE IF NOT EXISTS user_hwids (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT, hwid TEXT, ua TEXT, first_seen INTEGER, last_seen INTEGER, UNIQUE(username, hwid))").run();
+			} catch (e) {}
+			try {
 				await db.prepare("UPDATE users SET sub_token = lower(hex(randomblob(12))) WHERE sub_token IS NULL OR sub_token = ''").run();
 			} catch (e) {}
 			try {
 				await groupLegacyUsersIntoInbounds(db);
+			} catch (e) {}
+			try {
+				await db.prepare("UPDATE inbounds SET ws_path = '/' || lower(hex(randomblob(4))) WHERE ws_path IS NULL OR ws_path = ''").run();
 			} catch (e) {}
 			try {
 				// یک‌بار: کاربرهای قدیمی که تروجان داشتن (trojan_hash پر بود) تو لیست پروتکل هم تروجان بگیرن تا رفتارشون عوض نشه
@@ -2155,16 +1920,30 @@ function buildProxyList(eff) {
 	return proxyList;
 }
 function inboundPathBase(user, ib) {
-	return "/stream/aaaaaaaaaa/" + getUserPathKey(user) + (ib.id ? "/ib" + ib.id : "");
+	if (!ib.id) return "/stream/aaaaaaaaaa/" + getUserPathKey(user);
+	return normPrefix(ib.ws_path) + "/" + getUserPathKey(user) + "/ib" + ib.id;
 }
 function inboundIpsPorts(eff, host) {
-	let ips = [host];
+	let ips = [eff.address || host];
 	if (eff.ips) {
 		const parsed = String(eff.ips).split("\n").map((ip) => ip.trim()).filter((ip) => ip.length > 0);
 		if (parsed.length > 0) ips = parsed;
 	}
 	const ports = String(eff.port || "443").split(",").map((p) => p.trim()).filter((p) => p.length > 0);
 	return { ips, ports };
+}
+function parseSockopt(eff) {
+	try {
+		const o = eff.sockopt ? JSON.parse(eff.sockopt) : null;
+		if (!o || typeof o !== "object") return null;
+		const r = {};
+		if (o.tfo) r.tcp_fast_open = true;
+		if (o.mptcp) r.tcp_multi_path = true;
+		if (parseInt(o.mark, 10) > 0) r.routing_mark = parseInt(o.mark, 10);
+		return Object.keys(r).length ? r : null;
+	} catch (e) {
+		return null;
+	}
 }
 const SubscriptionService = {
 	// همه‌ی لینک‌های یک اینباند برای یک کاربر (vless / trojan)
@@ -2175,6 +1954,8 @@ const SubscriptionService = {
 		const protoFlags = getUserProtocols(eff);
 		const trojanPass = user.password || user.uuid;
 		const rawPath = inboundPathBase(user, ib);
+		const hostHdr = user.host_override || eff.ws_host || host;
+		const sniVal = user.host_override || eff.sni || host;
 		const proxyList = buildProxyList(eff);
 		const links = [];
 		for (let locIdx = 0; locIdx < proxyList.length; locIdx++) {
@@ -2199,8 +1980,13 @@ const SubscriptionService = {
 					if (eff.cipher_suites) userFrag += "&cs=" + encodeURIComponent(eff.cipher_suites);
 					if (eff.tls_mask) userFrag += "&mask=" + encodeURIComponent(eff.tls_mask);
 					if (eff.ech_config) userFrag += "&ech=" + encodeURIComponent(eff.ech_config);
-					if (protoFlags.vless) links.push("vl" + "e" + "ss://" + user.uuid + "@" + ip + ":" + portStr + "?path=" + currentDynPath + "&security=" + tlsVal + "&encryption=none&insecure=0&host=" + host + "&fp=" + fp + "&type=ws&allowInsecure=0&sni=" + host + userFrag + "#" + encodeURIComponent(remark));
-					if (protoFlags.trojan) links.push("trojan://" + encodeURIComponent(trojanPass) + "@" + ip + ":" + portStr + "?security=" + tlsVal + "&type=ws&host=" + host + "&path=" + currentDynPath + "&sni=" + host + "&fp=" + fp + userFrag + "#" + encodeURIComponent(remark + " (Trojan)"));
+					if (isTlsPort) {
+						if (eff.alpn) userFrag += "&alpn=" + encodeURIComponent(eff.alpn);
+						if (eff.pin_sha256) userFrag += "&pcs=" + encodeURIComponent(String(eff.pin_sha256).replace(/\s+/g, ""));
+						if (eff.verify_name) userFrag += "&vcn=" + encodeURIComponent(eff.verify_name);
+					}
+					if (protoFlags.vless) links.push("vl" + "e" + "ss://" + user.uuid + "@" + ip + ":" + portStr + "?path=" + currentDynPath + "&security=" + tlsVal + "&encryption=none&insecure=0&host=" + hostHdr + "&fp=" + fp + "&type=ws&allowInsecure=0&sni=" + sniVal + userFrag + "#" + encodeURIComponent(remark));
+					if (protoFlags.trojan) links.push("trojan://" + encodeURIComponent(trojanPass) + "@" + ip + ":" + portStr + "?security=" + tlsVal + "&type=ws&host=" + hostHdr + "&path=" + currentDynPath + "&sni=" + sniVal + "&fp=" + fp + userFrag + "#" + encodeURIComponent(remark + " (Trojan)"));
 				}
 			}
 		}
@@ -2234,7 +2020,7 @@ const SubscriptionService = {
 				"Access-Control-Allow-Origin": "*",
 				"Cache-Control": "no-store",
 				"Subscription-Userinfo": subUserInfo,
-				"Profile-Title": user.username,
+				"Profile-Title": "base64:" + btoa(unescape(encodeURIComponent(user.username))),
 				"Profile-Update-Interval": "6",
 			},
 		});
@@ -2250,8 +2036,11 @@ const SubscriptionService = {
 			const { ips, ports } = inboundIpsPorts(eff, host);
 			const fp = eff.fingerprint || "unsafe";
 			const safeFp = fp === "unsafe" ? "chrome" : fp;
-			const sni = eff.tls_mask || host;
+			const hostHdr = user.host_override || eff.ws_host || host;
+			const sni = eff.tls_mask || user.host_override || eff.sni || host;
 			const fragOn = !!((eff.frag_len && eff.frag_int) || eff.advanced_frag);
+			const alpn = eff.alpn ? String(eff.alpn).split(",").map((x) => x.trim()).filter(Boolean) : null;
+			const sock = parseSockopt(eff) || {};
 			const rawPath = inboundPathBase(user, ib);
 			const proxyList = buildProxyList(eff);
 			const protoFlags = getUserProtocols(eff);
@@ -2262,14 +2051,14 @@ const SubscriptionService = {
 				for (const ip of ips) {
 					for (const portStr of ports) {
 						const isTlsPort = TLS_PORTS.has(portStr);
-						const tlsObj = { enabled: true, server_name: sni, insecure: false, utls: { enabled: true, fingerprint: safeFp }, ...(fragOn ? { fragment: true } : {}) };
+						const tlsObj = { enabled: true, server_name: sni, insecure: false, utls: { enabled: true, fingerprint: safeFp }, ...(alpn && alpn.length ? { alpn } : {}), ...(fragOn ? { fragment: true } : {}) };
 						if (protoFlags.vless) {
-							const o = { type: "vless", tag: `ALIS-VLESS-${ib.id}-${ip}-${portStr}-loc${locIdx}`, server: ip, server_port: parseInt(portStr), uuid: user.uuid, packet_encoding: "xudp", transport: { type: "ws", path: currentDynPath, headers: { Host: host } } };
+							const o = { type: "vless", tag: `ALIS-VLESS-${ib.id}-${ip}-${portStr}-loc${locIdx}`, server: ip, server_port: parseInt(portStr), uuid: user.uuid, packet_encoding: "xudp", transport: { type: "ws", path: currentDynPath, headers: { Host: hostHdr } }, ...sock };
 							if (isTlsPort) o.tls = tlsObj;
 							outbounds.push(o);
 						}
 						if (protoFlags.trojan) {
-							const o = { type: "trojan", tag: `ALIS-Trojan-${ib.id}-${ip}-${portStr}-loc${locIdx}`, server: ip, server_port: parseInt(portStr), password: trojanPass, transport: { type: "ws", path: currentDynPath, headers: { Host: host } } };
+							const o = { type: "trojan", tag: `ALIS-Trojan-${ib.id}-${ip}-${portStr}-loc${locIdx}`, server: ip, server_port: parseInt(portStr), password: trojanPass, transport: { type: "ws", path: currentDynPath, headers: { Host: hostHdr } }, ...sock };
 							if (isTlsPort) o.tls = tlsObj;
 							outbounds.push(o);
 						}
@@ -2429,7 +2218,7 @@ async function handlevIees(env, storedData = null, ctx = null, request = null) {
 	let validUUID = null;
 	let connPathKey = "";
 	if (request) {
-		try { connPathKey = String(new URL(request.url).pathname.split("/")[3] || "").toLowerCase(); } catch (e) {}
+		try { connPathKey = parseConnPath(new URL(request.url).pathname).userKey; } catch (e) {}
 	}
 	const liveEntry = { sock: serverSock, ib: 0, id: () => validUUID, name: () => username };
 	LIVE_SOCKETS.add(liveEntry);
@@ -2798,7 +2587,7 @@ async function handlevIees(env, storedData = null, ctx = null, request = null) {
 				// پیشوند بعد از /stream/ هرچی باشه قبول می‌شه؛ فقط کلید کاربر (بخش آخر uuid) باید تو مسیر باشه.
 				// (قبلاً پیشوند ثابت بود و کانفیگ‌های قدیمی/ساب‌های کش‌شده‌ی کلاینت با پیشوند فرق داشتن → بسته می‌شدن)
 				const pathKey = getUserPathKey(user).toLowerCase();
-				const pathOk = /^\/stream\/[^\/]+\//.test(reqUrl.pathname) && reqUrl.pathname.toLowerCase().split("/")[3] === pathKey;
+				const pathOk = parseConnPath(reqUrl.pathname).userKey === pathKey;
 				if (!pathOk) {
 					serverSock.close();
 					return;
@@ -2974,11 +2763,6 @@ async function handlevIees(env, storedData = null, ctx = null, request = null) {
 							try {
 								s = await connectProxy(socks5, addr, port, dataPayload);
 							} catch (proxyErr) {
-								if (user.auto_rotate_user_proxy === 1) {
-									const replaceTask = replaceBrokenProxy(user.username, env, socks5, user.__ibId || 0);
-									if (ctx) ctx.waitUntil(replaceTask);
-									else replaceTask.catch(() => {});
-								}
 								throw proxyErr;
 							}
 						} else {
@@ -3039,7 +2823,7 @@ async function handlevIees(env, storedData = null, ctx = null, request = null) {
 			let trojanPathOk = false;
 			try {
 				const rp = new URL(request.url).pathname;
-				trojanPathOk = /^\/stream\/[^\/]+\//.test(rp) && rp.toLowerCase().split("/")[3] === getUserPathKey(user).toLowerCase();
+				trojanPathOk = parseConnPath(rp).userKey === getUserPathKey(user).toLowerCase();
 			} catch (e) {}
 			if (!trojanPathOk) {
 				serverSock.close();
@@ -3178,11 +2962,6 @@ async function handlevIees(env, storedData = null, ctx = null, request = null) {
 					try {
 						s = await connectProxy(socks5, addr, port, dataPayload);
 					} catch (proxyErr) {
-						if (user.auto_rotate_user_proxy === 1) {
-							const replaceTask = replaceBrokenProxy(user.username, env, socks5, user.__ibId || 0);
-							if (ctx) ctx.waitUntil(replaceTask);
-							else replaceTask.catch(() => {});
-						}
 						throw proxyErr;
 					}
 				} else {
@@ -4216,27 +3995,11 @@ async function connectHttp(proxyStr, destAddr, destPort, initialData) {
 		throw e;
 	}
 }
-const ALIS_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
-  <defs>
-    <radialGradient id="alisBg" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#0e2348"/>
-      <stop offset="100%" stop-color="#020617"/>
-    </radialGradient>
-    <filter id="alisGlow" x="-20%" y="-20%" width="140%" height="140%">
-      <feDropShadow dx="0" dy="0" stdDeviation="16" flood-color="#3b82f6" flood-opacity="0.6"/>
-    </filter>
-  </defs>
-  <rect width="512" height="512" rx="128" fill="#000000"/>
-  <rect x="48" y="48" width="416" height="416" rx="96" fill="url(#alisBg)" stroke="#3b82f6" stroke-width="16" filter="url(#alisGlow)"/>
-  <rect x="56" y="56" width="400" height="400" rx="88" fill="none" stroke="#60a5fa" stroke-width="4" stroke-opacity="0.4"/>
-  <g transform="translate(128, 128) scale(10.666)" filter="url(#alisGlow)">
-    <path d="M13 10V3L4 14h7v7l9-11h-7z" fill="#38bdf8" fill-opacity="0.3" stroke="#60a5fa" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-  </g>
-</svg>`;
+const ALIS_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#22d3ee"/><stop offset=".55" stop-color="#6366f1"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs><rect width="512" height="512" rx="128" fill="url(#g)"/><path d="M160 368 L256 128 L352 368" fill="none" stroke="#fff" stroke-width="40" stroke-linecap="round" stroke-linejoin="round"/><path d="M204 296 H308" stroke="#fff" stroke-width="40" stroke-linecap="round"/><circle cx="256" cy="104" r="28" fill="#fff" opacity=".92"/></svg>`;
 const PWA_MANIFEST = JSON.stringify({
 	name: "Alis Panel",
 	short_name: "Alis Panel",
-	description: "پنل مدیریت پیشرفته کانفیگ و کاربران آلیس",
+	description: "پنل مدیریت پیشرفته کانفیگ و کاربران علیرضا",
 	start_url: "/panel",
 	scope: "/",
 	display: "standalone",
@@ -4666,6 +4429,7 @@ const HTML_TEMPLATES = {
 	setup: `<!DOCTYPE html>
 <html lang="fa" dir="rtl" class="dark">
 <head>
+	<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20viewBox%3D%220%200%2064%2064%22%20width%3D%2264%22%20height%3D%2264%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20aria-hidden%3D%22true%22%3E%3Cdefs%3E%3ClinearGradient%20id%3D%22alg%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%221%22%20y2%3D%221%22%3E%3Cstop%20offset%3D%220%22%20stop-color%3D%22%2322d3ee%22%2F%3E%3Cstop%20offset%3D%22.55%22%20stop-color%3D%22%236366f1%22%2F%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%23a855f7%22%2F%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2216%22%20fill%3D%22url(%23alg)%22%2F%3E%3Cpath%20d%3D%22M20%2047%20L32%2017%20L44%2047%22%20fill%3D%22none%22%20stroke%3D%22%23fff%22%20stroke-width%3D%225%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3Cpath%20d%3D%22M25.5%2037%20H38.5%22%20stroke%3D%22%23fff%22%20stroke-width%3D%225%22%20stroke-linecap%3D%22round%22%2F%3E%3Ccircle%20cx%3D%2232%22%20cy%3D%2212.5%22%20r%3D%223.5%22%20fill%3D%22%23fff%22%20opacity%3D%22.92%22%2F%3E%3C%2Fsvg%3E">
 	<meta charset="UTF-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1.0">
 	<title>تعریف رمز عبور پـنـل</title>
@@ -4730,6 +4494,7 @@ const HTML_TEMPLATES = {
 	login: `<!DOCTYPE html>
 <html lang="fa" dir="rtl" class="dark">
 <head>
+	<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20viewBox%3D%220%200%2064%2064%22%20width%3D%2264%22%20height%3D%2264%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20aria-hidden%3D%22true%22%3E%3Cdefs%3E%3ClinearGradient%20id%3D%22alg%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%221%22%20y2%3D%221%22%3E%3Cstop%20offset%3D%220%22%20stop-color%3D%22%2322d3ee%22%2F%3E%3Cstop%20offset%3D%22.55%22%20stop-color%3D%22%236366f1%22%2F%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%23a855f7%22%2F%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2216%22%20fill%3D%22url(%23alg)%22%2F%3E%3Cpath%20d%3D%22M20%2047%20L32%2017%20L44%2047%22%20fill%3D%22none%22%20stroke%3D%22%23fff%22%20stroke-width%3D%225%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3Cpath%20d%3D%22M25.5%2037%20H38.5%22%20stroke%3D%22%23fff%22%20stroke-width%3D%225%22%20stroke-linecap%3D%22round%22%2F%3E%3Ccircle%20cx%3D%2232%22%20cy%3D%2212.5%22%20r%3D%223.5%22%20fill%3D%22%23fff%22%20opacity%3D%22.92%22%2F%3E%3C%2Fsvg%3E">
 	<meta charset="UTF-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1.0">
 	<title>ورود به پــنــل مدیریت</title>
@@ -4839,7 +4604,7 @@ const HTML_TEMPLATES = {
 	<meta charset="UTF-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1.0">
 	<title>A L I S</title>
-	<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚡</text></svg>">
+	<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20viewBox%3D%220%200%2064%2064%22%20width%3D%2264%22%20height%3D%2264%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20aria-hidden%3D%22true%22%3E%3Cdefs%3E%3ClinearGradient%20id%3D%22alg%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%221%22%20y2%3D%221%22%3E%3Cstop%20offset%3D%220%22%20stop-color%3D%22%2322d3ee%22%2F%3E%3Cstop%20offset%3D%22.55%22%20stop-color%3D%22%236366f1%22%2F%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%23a855f7%22%2F%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2216%22%20fill%3D%22url(%23alg)%22%2F%3E%3Cpath%20d%3D%22M20%2047%20L32%2017%20L44%2047%22%20fill%3D%22none%22%20stroke%3D%22%23fff%22%20stroke-width%3D%225%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3Cpath%20d%3D%22M25.5%2037%20H38.5%22%20stroke%3D%22%23fff%22%20stroke-width%3D%225%22%20stroke-linecap%3D%22round%22%2F%3E%3Ccircle%20cx%3D%2232%22%20cy%3D%2212.5%22%20r%3D%223.5%22%20fill%3D%22%23fff%22%20opacity%3D%22.92%22%2F%3E%3C%2Fsvg%3E">
 	<script>
 		const originalWarn = console.warn;
 		console.warn = (...args) => {
@@ -4954,58 +4719,13 @@ const HTML_TEMPLATES = {
 		<div class="max-w-6xl mx-auto flex flex-col md:flex-row justify-between items-center gap-4">
 			<div class="flex flex-row flex-wrap justify-center items-center gap-3 w-full md:w-auto">
 				<h1 class="text-lg font-bold flex items-center gap-2" dir="ltr">
-					⚡️ A L I S
+					<svg viewBox="0 0 64 64" width="26" height="26" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="display:inline-block;vertical-align:middle"><defs><linearGradient id="alg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#22d3ee"/><stop offset=".55" stop-color="#6366f1"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#alg)"/><path d="M20 47 L32 17 L44 47" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><path d="M25.5 37 H38.5" stroke="#fff" stroke-width="5" stroke-linecap="round"/><circle cx="32" cy="12.5" r="3.5" fill="#fff" opacity=".92"/></svg> A L I S
 					<span id="panel-version" class="text-xs px-2 py-0.5 font-semibold bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-400 rounded-full">v1.11.4</span>
 				</h1>
-				<div class="flex items-center gap-3 bg-gray-100 dark:bg-zinc-800/60 px-3 py-1.5 rounded-full border border-gray-200 dark:border-zinc-800/80 shadow-sm flex-shrink-0 w-fit">
-					<a href="https://github.com/aaaaaaaaaa" target="_blank" rel="noopener noreferrer" class="text-gray-600 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200 transition-all transform hover:scale-125 duration-200 flex-shrink-0" title="GitHub">
-						<svg class="w-[22px] h-[22px] flex-shrink-0" viewBox="0 0 24 24" fill="currentColor">
-							<path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/>
-						</svg>
-					</a>
-					<a href="https://t.me/aaaaaaaaaa" target="_blank" rel="noopener noreferrer" class="text-sky-500 hover:text-sky-600 dark:hover:text-sky-400 transition-all transform hover:scale-125 duration-200 flex-shrink-0" title="Telegram">
-						<svg class="w-[22px] h-[22px] flex-shrink-0" viewBox="0 0 24 24" fill="currentColor">
-							<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm4.64 6.8c-.15 1.58-.8 5.42-1.13 7.19-.14.75-.42 1-.68 1.03-.58.05-1.02-.38-1.58-.75-.88-.58-1.38-.94-2.23-1.5-.99-.65-.35-1.01.22-1.59.15-.15 2.71-2.48 2.76-2.69a.2.2 0 00-.05-.18c-.06-.05-.14-.03-.21-.02-.09.02-1.49.94-4.22 2.79-.4.27-.76.41-1.08.4-.36-.01-1.04-.2-1.55-.37-.63-.2-1.12-.31-1.08-.66.02-.18.27-.36.74-.55 2.92-1.27 4.86-2.11 5.83-2.51 2.78-1.16 3.35-1.36 3.73-1.37.08 0 .27.02.39.12.1.08.13.19.14.27-.01.06.01.24 0 .24z"/>
-						</svg>
-					</a>
-					<a href="https://t.me/aaaaaaaaaa_BOT" target="_blank" rel="noopener noreferrer" class="text-green-500 hover:text-green-600 dark:hover:text-green-400 transition-all transform hover:scale-125 duration-200 flex-shrink-0" title="Bot">
-						<svg class="w-[22px] h-[22px] flex-shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-							<path d="M12 8V4H8"/>
-							<rect width="16" height="12" x="4" y="8" rx="2"/>
-							<path d="M2 14h2"/>
-							<path d="M20 14h2"/>
-							<path d="M15 13v2"/>
-							<path d="M9 13v2"/>
-						</svg>
-					</a>
-				</div>
+				
 			</div>
 			<div class="flex flex-col items-center gap-2 w-full md:w-auto mt-2 md:mt-0">
 			<div class="flex items-center justify-center flex-wrap gap-3 w-full md:w-auto">
-				<button onclick="toggleSupportModal(true)" 
-						class="p-2 rounded-md 
-							   bg-red-50 dark:bg-red-950/30 
-							   border border-red-200 dark:border-red-900 
-							   hover:bg-red-100 dark:hover:bg-red-900/50 
-							   transition-all duration-200 
-							   text-red-600 dark:text-red-400 shadow-sm" 
-						title="حمایت از ما">
-					<svg class="w-5 h-5 animate-pulse" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-						<path stroke-linecap="round" stroke-linejoin="round" d="M21 8.25c0-2.485-2.099-4.5-4.688-4.5-1.935 0-3.597 1.126-4.312 2.733-.715-1.607-2.377-2.733-4.313-2.733C5.1 3.75 3 5.765 3 8.25c0 7.22 9 12 9 12s9-4.78 9-12z" />
-					</svg>
-				</button>
-				<button onclick="toggleInfoModal(true)" 
-						class="p-2 rounded-md 
-							   bg-purple-50 dark:bg-purple-950/30 
-							   border border-purple-200 dark:border-purple-900 
-							   hover:bg-purple-100 dark:hover:bg-purple-900/50 
-							   transition-all duration-200 
-							   text-purple-600 dark:text-purple-400 shadow-sm" 
-						title="اطلاعات">
-					<svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-						<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path>
-					</svg>
-				</button>
 				<button onclick="restartCore()"
 						class="p-2 rounded-md 
 							   bg-blue-50 dark:bg-blue-950/30 
@@ -5059,20 +4779,6 @@ const HTML_TEMPLATES = {
 					<svg id="moon-icon" class="w-5 h-5 block dark:hidden" fill="none" stroke="currentColor" viewBox="0 0 24 24">
 						<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z"></path>
 					</svg>
-				</button>
-				<button id="update-toggle" onclick="checkForUpdates(true)" 
-						class="p-2 rounded-md 
-							   bg-green-50 dark:bg-green-950/30 
-							   border border-green-200 dark:border-green-900 
-							   hover:bg-green-100 dark:hover:bg-green-900/50 
-							   transition-all duration-200 
-							   text-green-700 dark:text-green-500 
-							   relative shadow-sm" 
-						title="آپدیت">
-					<svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-						<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 11l3-3m0 0l3 3m-3-3v8m0-13a9 9 0 110 18 9 9 0 010-18z"></path>
-					</svg>
-					<span id="update-badge" class="absolute top-0 right-0 w-2.5 h-2.5 bg-red-500 border-2 border-green-50 dark:border-green-900 rounded-full hidden animate-pulse"></span>
 				</button>
 				<button onclick="toggleSettingsModal(true)" 
 						class="p-2 rounded-md 
@@ -5130,7 +4836,7 @@ const HTML_TEMPLATES = {
 				
 			</span>
 			<div class="p-1 bg-green-50 dark:bg-green-950/30 text-green-600 dark:text-green-400 rounded-md flex-shrink-0">
-				<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
+				<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M12 3l1.9 5.6 5.6 1.9-5.6 1.9L12 18l-1.9-5.6-5.6-1.9 5.6-1.9z"></path></svg>
 			</div>
 		</div>
 		<div class="flex items-end justify-between relative z-10 w-full mt-0.5">
@@ -5256,7 +4962,7 @@ const HTML_TEMPLATES = {
 							<option value="all">🔍 همه</option>
 							<option value="active">✅ فعال</option>
 							<option value="disabled">⛔ غیرفعال</option>
-							<option value="online">⚡ آنلاین</option>
+							<option value="online">✦ آنلاین</option>
 							<option value="expired">⏳ منقضی / تمام‌شده</option>
 						</select>
 						<select id="user-sort" onchange="renderUsers()" class="flex-1 min-w-0 px-2 py-2 bg-gray-50 dark:bg-amoled-input border border-gray-300 dark:border-amoled-border rounded-lg text-xs font-bold text-gray-700 dark:text-zinc-200 focus:outline-none">
@@ -5326,6 +5032,23 @@ const HTML_TEMPLATES = {
 						<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">یادداشت (اختیاری)</label>
 						<input type="text" id="um-note" maxlength="300" placeholder="مثلاً: دوست علی - اشتراک ماهانه" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-semibold text-gray-800 dark:text-zinc-100 shadow-sm">
 					</div>
+										<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+						<div>
+							<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">Group (گروه)</label>
+							<input type="text" id="um-group" maxlength="60" placeholder="e.g. customer-a" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-semibold text-gray-800 dark:text-zinc-100 shadow-sm">
+						</div>
+						<div>
+							<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">Host Rule Override (خالی = قانون اینباند)</label>
+							<input type="text" id="um-host-override" dir="ltr" spellcheck="false" placeholder="example.com" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-semibold text-gray-800 dark:text-zinc-100 shadow-sm font-mono">
+						</div>
+						<div class="sm:col-span-2">
+							<div class="flex items-center justify-between mb-1">
+								<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400">Subscription ID (توکن ساب‌لینک)</label>
+								<button type="button" onclick="alisFillOne('subid')" class="text-[10px] font-bold text-blue-600 dark:text-blue-400">🎲 تصادفی</button>
+							</div>
+							<input type="text" id="um-subid" dir="ltr" spellcheck="false" maxlength="64" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-semibold text-gray-800 dark:text-zinc-100 shadow-sm font-mono">
+						</div>
+					</div>
 					<p id="um-warn" class="hidden text-[10px] font-bold text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/40 rounded-lg p-2">⚠️ با تغییر UUID، رمز یا Path، کانفیگ فعلی این کاربر فوراً از کار می‌افته و اتصال‌های زنده‌ش قطع می‌شه؛ ساب‌لینک همون می‌مونه و کلاینت با آپدیت ساب کانفیگ جدید رو می‌گیره.</p>
 				</div>
 				<div class="p-4 bg-gray-50/70 dark:bg-amoled-input/30 border border-gray-200/70 dark:border-amoled-border rounded-xl space-y-3">
@@ -5360,7 +5083,32 @@ const HTML_TEMPLATES = {
 							<input type="number" id="um-ip-limit" min="0" step="1" placeholder="نامحدود" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-sm font-semibold text-gray-800 dark:text-zinc-100 shadow-sm">
 						</div>
 					</div>
+										<div class="grid grid-cols-2 gap-3">
+						<div>
+							<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">HWID Limit (تعداد دستگاه)</label>
+							<input type="number" id="um-hwid" min="0" step="1" placeholder="نامحدود" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-semibold text-gray-800 dark:text-zinc-100 shadow-sm">
+						</div>
+						<div>
+							<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">Traffic Reset</label>
+							<select id="um-reset-mode" onchange="alisApplyResetMode(this.value)" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-semibold text-gray-800 dark:text-zinc-100 shadow-sm cursor-pointer">
+								<option value="never">Never</option>
+								<option value="daily">Daily</option>
+								<option value="weekly">Weekly</option>
+								<option value="monthly">Monthly</option>
+								<option value="custom">Custom (جزئیات پایین)</option>
+							</select>
+						</div>
+					</div>
+					<p class="text-[10px] font-medium text-gray-500 dark:text-zinc-400 -mt-1">HWID فقط وقتی کار می‌کنه که کلاینت هدر x-hwid بفرسته (Happ، Hiddify، Streisand و v2rayTun). کلاینت‌هایی که نفرستن محدود نمی‌شن.</p>
 					<label class="flex items-center justify-between gap-3 cursor-pointer select-none p-2.5 rounded-lg border border-gray-200 dark:border-amoled-border bg-white dark:bg-slate-900">
+						<span class="text-[11px] font-bold text-gray-700 dark:text-zinc-300">Auto renewal (با تموم‌شدن مدت، خودکار تمدید + صفر شدن حجم)</span>
+						<span class="relative inline-flex items-center">
+							<input type="checkbox" id="um-auto-renew" class="sr-only peer">
+							<span class="w-9 h-5 bg-gray-200 rounded-full peer dark:bg-zinc-700 peer-checked:bg-emerald-600 transition-colors"></span>
+							<span class="absolute top-[2px] right-[2px] w-4 h-4 bg-white rounded-full transition-transform peer-checked:-translate-x-4"></span>
+						</span>
+					</label>
+<label class="flex items-center justify-between gap-3 cursor-pointer select-none p-2.5 rounded-lg border border-gray-200 dark:border-amoled-border bg-white dark:bg-slate-900">
 						<span class="text-[11px] font-bold text-gray-700 dark:text-zinc-300">شروع مدت از اولین اتصال</span>
 						<span class="relative inline-flex items-center">
 							<input type="checkbox" id="um-start-first" class="sr-only peer">
@@ -5423,6 +5171,7 @@ const HTML_TEMPLATES = {
 			</div>
 			<div class="px-4 sm:px-5 py-3 border-t border-gray-200 dark:border-amoled-border bg-gray-50/70 dark:bg-amoled-bg/60 flex gap-2">
 				<button type="submit" id="um-submit" class="flex-1 py-2.5 bg-green-600 hover:bg-green-700 text-white font-black rounded-xl text-sm transition">ایجاد کاربر</button>
+				<button type="button" id="um-clone-btn" onclick="cloneCurrentUser()" class="hidden px-4 py-2.5 bg-transparent border-2 border-blue-500 text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/20 font-bold rounded-xl text-sm transition">📄 کپی کاربر</button>
 				<button type="button" onclick="closeUserModal()" class="px-5 py-2.5 bg-transparent border-2 border-red-500 text-red-600 dark:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 font-bold rounded-xl text-sm transition">انصراف</button>
 			</div>
 		</form>
@@ -5434,7 +5183,7 @@ const HTML_TEMPLATES = {
 		<div class="flex justify-between items-center mb-4 relative z-10">
 			<h3 class="text-sm font-black text-gray-900 dark:text-white flex items-center gap-2">
 				<span class="text-lg">📲</span>
-				<span id="pwa-modal-title">راهنمای نصب اپلیکیشن آلیس</span>
+				<span id="pwa-modal-title">راهنمای نصب اپلیکیشن علیرضا</span>
 			</h3>
 			<button onclick="togglePwaModal(false)" class="p-1 rounded-md text-gray-400 hover:text-red-500 cursor-pointer transition">
 				<svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
@@ -5442,62 +5191,16 @@ const HTML_TEMPLATES = {
 		</div>
 		<div class="flex items-center gap-3 p-3 bg-green-50/50 dark:bg-green-900/10 rounded-xl border border-green-200/70 dark:border-green-800/50 mb-4 text-right">
 			<div class="w-11 h-11 rounded-xl bg-green-50 dark:bg-green-950/60 border-2 border-green-500 flex items-center justify-center text-green-600 dark:text-green-400 flex-shrink-0 shadow-md">
-				<svg class="w-6 h-6 text-green-600 dark:text-green-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
+				<svg class="w-6 h-6 text-green-600 dark:text-green-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M12 3l1.9 5.6 5.6 1.9-5.6 1.9L12 18l-1.9-5.6-5.6-1.9 5.6-1.9z"></path></svg>
 			</div>
 			<div>
-				<h4 class="text-xs font-black text-gray-900 dark:text-white">پنل آلیس</h4>
+				<h4 class="text-xs font-black text-gray-900 dark:text-white">پنل علیرضا</h4>
 				<span class="text-[10px] text-gray-500 dark:text-zinc-400 block">اپلیکیشن پیشرفته و مستقل وب (PWA)</span>
 			</div>
 		</div>
 		<div id="pwa-instructions-list" class="space-y-2.5 text-right text-xs text-gray-700 dark:text-zinc-300 font-medium leading-relaxed select-none mb-5 max-h-48 overflow-y-auto pr-1">
 		</div>
 		<button onclick="togglePwaModal(false)" class="w-full py-2.5 bg-transparent border-2 border-green-600 text-green-700 hover:bg-green-900/20 hover:text-green-800 dark:border-green-500 dark:text-green-400 dark:hover:bg-green-900/40 dark:hover:text-green-300 font-bold rounded-xl text-xs transition shadow-sm cursor-pointer active:scale-95">متوجه شدم</button>
-	</div>
-</div>
-<div id="info-modal" class="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-black/60 opacity-0 pointer-events-none transition-all duration-300 ease-out">
-	<div class="w-full max-w-md bg-white dark:bg-amoled-card border border-purple-500/50 rounded-md shadow-2xl overflow-hidden p-6 text-center transition-all transform duration-300 opacity-0 scale-95 ease-out flex flex-col">
-		
-		<div class="inline-flex items-center justify-center w-14 h-14 rounded-full bg-purple-100 dark:bg-purple-900/30 text-purple-500 mb-3 shadow-inner mx-auto flex-shrink-0">
-			<svg class="w-7 h-7" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-				<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z"></path>
-			</svg>
-		</div>
-		
-		<h3 class="font-black text-lg text-gray-900 dark:text-white mb-3">اطلاعیه مهم امنیتی و وضعیت پروژه</h3>
-		
-		<div class="text-xs text-gray-600 dark:text-gray-300 mb-4 leading-relaxed font-medium text-justify space-y-2">
-			<p>
-				با کمال تأسف به اطلاع می‌رسانیم که مخزن گیت‌هاب پروژه آلیس به دلیل گزارش‌های کذب و مغرضانه برخی از افراد سودجو و <strong>فروشندگان کانفیگ</strong> مسدود شده است.
-			</p>
-			<p>
-				این شیادین با انتشار شایعات بی‌اساس مبنی بر ناامن بودن پنل یا سرقت اطلاعات، قصد تخریب این پروژه رایگان را دارند تا منافع مالی خود را حفظ کنند.
-			</p>
-			<p>
-				پروژه آلیس همواره بر پایه شفافیت مطلق بنا شده است. برای اثبات این موضوع، سورس‌کد کامل پنل در دسترس شماست. لطفاً به شایعات توجه نکنید و برای اطمینان خاطر، کدها را مستقلاً با ابزارهای هوش مصنوعی بررسی کنید تا به سلامت و امنیت کامل پروژه پی ببرید.
-			</p>
-			<p class="text-amber-600 dark:text-amber-400 font-bold text-center mt-2 border-t border-gray-100 dark:border-zinc-800/50 pt-2.5">
-				ادامه این مسیر و مقابله با این تخریب‌ها برای ما بسیار دشوار شده است. حمایت‌های شما تنها دلگرمی ما برای سرپا نگه داشتن این پروژه است.
-			</p>
-		</div>
-		
-		<div class="flex flex-col gap-2 mt-auto">
-			<div class="flex flex-col sm:flex-row gap-2 w-full">
-				<button onclick="downloadAlisSource()" class="flex-1 py-2 bg-transparent border-2 border-blue-600 text-blue-700 hover:bg-blue-900/20 hover:text-blue-800 dark:border-blue-500 dark:text-blue-400 dark:hover:bg-blue-900/40 dark:hover:text-blue-300 font-bold rounded-md text-[11px] transition duration-300 shadow-sm flex items-center justify-center gap-1.5">
-					<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4"></path></svg>
-					دریافت سورس‌کد
-				</button>
-				
-				<button onclick="window.open('https://donatonion.ir-aaaaaaaaaa.workers.dev/', '_blank')" class="flex-1 py-2 bg-transparent border-2 border-green-600 text-green-700 hover:bg-green-900/20 hover:text-green-800 dark:border-green-500 dark:text-green-400 dark:hover:bg-green-900/40 dark:hover:text-green-300 font-bold rounded-md text-[11px] transition duration-300 shadow-sm flex items-center justify-center gap-1.5">
-					<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4.318 6.318a4.5 4.5 0 000 6.364L12 20.364l7.682-7.682a4.5 4.5 0 00-6.364-6.364L12 7.636l-1.318-1.318a4.5 4.5 0 00-6.364 0z"></path></svg>
-					حمایت از پروژه
-				</button>
-			</div>
-			
-			<button onclick="toggleInfoModal(false)" class="w-full py-2.5 bg-transparent border-2 border-purple-600 text-purple-700 hover:bg-purple-900/20 hover:text-purple-800 dark:border-purple-500 dark:text-purple-400 dark:hover:bg-purple-900/40 dark:hover:text-purple-300 font-black rounded-md text-sm transition duration-300 shadow-sm">
-				متوجه شدم
-			</button>
-		</div>
-		
 	</div>
 </div>
 <div id="usage-warning-modal" class="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-black/60  opacity-0 pointer-events-none transition-all duration-300 ease-out">
@@ -5510,19 +5213,6 @@ const HTML_TEMPLATES = {
 			درخواست‌های روزانه کلودفلر شما از ۹۰,۰۰۰ عبور کرده است. در صورت عبور از محدودیت رایگان ۱۰۰,۰۰۰ درخواست، دسترسی به پـنـل و اتصالات تا ساعت ۳:۳۰ بامداد (به وقت ایران) قطع خواهد شد.
 		</p>
 		<button onclick="closeUsageWarning()" class="w-full py-3.5 bg-transparent border-2 border-green-600 text-green-700 hover:bg-green-900/20 hover:text-green-800 dark:border-green-500 dark:text-green-500 dark:hover:bg-green-900/40 dark:hover:text-green-400 font-black rounded-md text-sm transition duration-300 shadow-lg">
-			متوجه شدم
-		</button>
-	</div>
-</div>
-<div id="global-message-modal" class="fixed inset-0 z-[86] flex items-center justify-center p-4 bg-black/60  opacity-0 pointer-events-none transition-all duration-300 ease-out">
-	<div class="w-full max-w-md bg-white dark:bg-amoled-card border border-blue-500/50 rounded-md shadow-2xl overflow-hidden p-6 text-center transition-all transform duration-300 opacity-0 scale-95 ease-out">
-		<div class="inline-flex items-center justify-center w-16 h-16 rounded-full bg-blue-100 dark:bg-blue-900/30 text-blue-500 mb-4 shadow-inner">
-			<svg class="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
-		</div>
-		<h3 class="font-black text-xl text-gray-900 dark:text-white mb-4">پیام همگانی</h3>
-		<div id="global-message-content" class="mb-6 w-full text-center">
-		</div>
-		<button id="global-message-close-btn" class="w-full py-3.5 bg-transparent border-2 border-blue-600 text-blue-700 hover:bg-blue-900/20 hover:text-blue-800 dark:border-blue-500 dark:text-blue-500 dark:hover:bg-blue-900/40 dark:hover:text-blue-400 font-black rounded-md text-sm transition duration-300 shadow-lg">
 			متوجه شدم
 		</button>
 	</div>
@@ -5561,12 +5251,32 @@ const HTML_TEMPLATES = {
 								</div>
 								<span class="sm:hidden text-[10px] sm:text-xs font-bold whitespace-nowrap">مشخصات</span>
 							</button>
+							<button type="button" onclick="switchUserTab('tab-stream')" id="tab-btn-stream" class="user-modal-tab-btn flex-1 md:flex-initial flex flex-col sm:flex-row items-center justify-center sm:justify-start gap-1 sm:gap-3 p-1.5 sm:p-3 rounded-xl transition text-center sm:text-right cursor-pointer select-none bg-transparent hover:bg-gray-100 dark:hover:bg-amoled-input/50 border border-transparent text-gray-600 dark:text-zinc-400 font-medium">
+								<div class="flex-shrink-0 w-4 h-4 sm:w-8 sm:h-8 rounded sm:rounded-lg flex items-center justify-center bg-gray-200/60 dark:bg-slate-900 text-gray-500 dark:text-zinc-400">
+									<svg class="w-3 h-3 sm:w-4 sm:h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 9l4-4 4 4m0 6l-4 4-4-4"></path></svg>
+								</div>
+								<div class="hidden sm:block text-right">
+									<div class="text-xs font-black">Stream</div>
+									<div class="text-[10px] opacity-75 font-normal">ترنسمیشن، Host، Path، Sockopt</div>
+								</div>
+								<span class="sm:hidden text-[10px] sm:text-xs font-bold whitespace-nowrap">Stream</span>
+							</button>
+							<button type="button" onclick="switchUserTab('tab-security')" id="tab-btn-security" class="user-modal-tab-btn flex-1 md:flex-initial flex flex-col sm:flex-row items-center justify-center sm:justify-start gap-1 sm:gap-3 p-1.5 sm:p-3 rounded-xl transition text-center sm:text-right cursor-pointer select-none bg-transparent hover:bg-gray-100 dark:hover:bg-amoled-input/50 border border-transparent text-gray-600 dark:text-zinc-400 font-medium">
+								<div class="flex-shrink-0 w-4 h-4 sm:w-8 sm:h-8 rounded sm:rounded-lg flex items-center justify-center bg-gray-200/60 dark:bg-slate-900 text-gray-500 dark:text-zinc-400">
+									<svg class="w-3 h-3 sm:w-4 sm:h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m5.6-4A12 12 0 0112 3a12 12 0 01-8.6 3.2A12 12 0 003 12c0 5.6 3.8 10.3 9 11.6 5.2-1.3 9-6 9-11.6 0-1.7-.3-3.3-.4-4.9z"></path></svg>
+								</div>
+								<div class="hidden sm:block text-right">
+									<div class="text-xs font-black">Security</div>
+									<div class="text-[10px] opacity-75 font-normal">TLS، SNI، ALPN، ECH</div>
+								</div>
+								<span class="sm:hidden text-[10px] sm:text-xs font-bold whitespace-nowrap">Security</span>
+							</button>
 							<button type="button" onclick="switchUserTab('tab-ports-network')" id="tab-btn-ports-network" class="user-modal-tab-btn flex-1 md:flex-initial flex flex-col sm:flex-row items-center justify-center sm:justify-start gap-1 sm:gap-3 p-1.5 sm:p-3 rounded-xl transition text-center sm:text-right cursor-pointer select-none bg-transparent hover:bg-gray-100 dark:hover:bg-amoled-input/50 border border-transparent text-gray-600 dark:text-zinc-400 font-medium">
 								<div class="flex-shrink-0 w-4 h-4 sm:w-8 sm:h-8 rounded sm:rounded-lg flex items-center justify-center bg-gray-200/60 dark:bg-slate-900 text-gray-500 dark:text-zinc-400">
 									<svg class="w-3 h-3 sm:w-4 sm:h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 01-9 9m9-9a9 9 0 00-9-9m9 9H3m9 9a9 9 0 01-9-9m9 9c1.657 0 3-4.03 3-9s-1.343-9-3-9m0 18c-1.657 0-3-4.03-3-9s1.343-9 3-9m-9 9a9 9 0 019-9"></path></svg>
 								</div>
 								<div class="hidden sm:block text-right">
-									<div class="text-xs font-black">پورت‌های اتصال و شبکه</div>
+									<div class="text-xs font-black">شبکه، پورت و آی‌پی</div>
 									<div class="text-[10px] opacity-75 font-normal">پورت‌ها، آی‌پی تمیز و فرگمنت</div>
 								</div>
 								<span class="sm:hidden text-[10px] sm:text-xs font-bold whitespace-nowrap">پورت و IP</span>
@@ -5598,37 +5308,132 @@ const HTML_TEMPLATES = {
 						<div id="tab-user-info" class="user-tab-panel space-y-4">
 							<div class="p-4 bg-gray-50/70 dark:bg-amoled-input/30 border border-gray-200/70 dark:border-amoled-border rounded-xl space-y-3">
 								<div class="flex items-center justify-between">
-									<label class="text-xs font-black text-gray-700 dark:text-zinc-200 flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-blue-500"></span>نام اینباند</label>
+									<label class="text-xs font-black text-gray-700 dark:text-zinc-200 flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-blue-500"></span>Remark (نام اینباند)</label>
 									<button type="button" onclick="autoFillUsernameFromCountry()" class="text-[10px] font-bold text-blue-600 dark:text-blue-400">🎲 نام پیشنهادی</button>
 								</div>
-								<input type="text" id="input-name" maxlength="40" placeholder="مثلاً: Netherlands-Fast" class="w-full px-3 py-2.5 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-sm font-semibold text-gray-800 dark:text-zinc-100 shadow-sm">
-								<p class="text-[10px] font-medium text-gray-500 dark:text-zinc-400">این اسم توی اسم کانفیگ‌های کلاینت دیده می‌شه.</p>
-							</div>
-							<div class="p-4 bg-gray-50/70 dark:bg-amoled-input/30 border border-gray-200/70 dark:border-amoled-border rounded-xl space-y-3">
-								<label class="text-xs font-black text-gray-700 dark:text-zinc-200 flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-emerald-500"></span>پروتکل‌های اتصال (حداقل یکی الزامیه)</label>
-								<div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-									<label class="flex items-center justify-between gap-3 p-3 rounded-lg border border-gray-200 dark:border-amoled-border bg-white dark:bg-slate-900 cursor-pointer">
-										<span>
-											<span class="text-xs font-black text-gray-800 dark:text-zinc-200 block">پروتکل VLESS</span>
-											<span class="text-[10px] font-medium text-gray-500 dark:text-zinc-400">سبک و پرسرعت</span>
-										</span>
-										<input type="checkbox" id="input-proto-vless" checked onchange="handleProtocolChange(this)" class="w-4 h-4 rounded cursor-pointer" style="filter: none !important; accent-color: #16a34a !important;">
-									</label>
-									<label class="flex items-center justify-between gap-3 p-3 rounded-lg border border-gray-200 dark:border-amoled-border bg-white dark:bg-slate-900 cursor-pointer">
-										<span>
-											<span class="text-xs font-black text-gray-800 dark:text-zinc-200 block">پروتکل Trojan</span>
-											<span class="text-[10px] font-medium text-gray-500 dark:text-zinc-400">امنیتی پیشرفته</span>
-										</span>
-										<input type="checkbox" id="input-proto-trojan" onchange="handleProtocolChange(this)" class="w-4 h-4 rounded cursor-pointer" style="filter: none !important; accent-color: #16a34a !important;">
-									</label>
+								<input type="text" id="input-name" maxlength="60" placeholder="مثلاً: nl1 یا هر اسمی، حتی با شکلک 😎" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-sm font-semibold text-gray-800 dark:text-zinc-100 shadow-sm">
+								<div>
+									<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">Protocol</label>
+									<select id="input-protocol" onchange="syncProtocolBoxes()" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-semibold text-gray-800 dark:text-zinc-100 shadow-sm cursor-pointer">
+										<option value="vless" selected>vless</option>
+										<option value="trojan">trojan</option>
+										<option value="both">vless + trojan (هر دو در یک اینباند)</option>
+									</select>
+									<input type="checkbox" id="input-proto-vless" checked class="hidden">
+									<input type="checkbox" id="input-proto-trojan" class="hidden">
+									<p class="mt-1 text-[10px] font-medium text-gray-500 dark:text-zinc-400">VMess پشتیبانی نمی‌شه: ورکر کلودفلر فقط VLESS و Trojan رو سرو می‌کنه.</p>
+								</div>
+								<div>
+									<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">Address (آدرس اتصال در کانفیگ؛ خالی = دامنه‌ی همین پنل)</label>
+									<input type="text" id="input-address" dir="ltr" spellcheck="false" placeholder="" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-mono font-semibold text-gray-800 dark:text-zinc-100 shadow-sm">
+									<p class="mt-1 text-[10px] font-medium text-gray-500 dark:text-zinc-400">اگه آی‌پی تمیز هم پر کنی، آی‌پی‌های تمیز اولویت دارن.</p>
+								</div>
+								<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+									<div>
+										<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">Subscription sort order</label>
+										<input type="number" id="input-sort-order" min="0" step="1" value="1" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-semibold text-gray-800 dark:text-zinc-100 shadow-sm">
+									</div>
+									<div class="flex items-end">
+										<label class="flex items-center justify-between gap-3 p-2.5 rounded-lg border border-gray-200 dark:border-amoled-border bg-white dark:bg-slate-900 cursor-pointer">
+	<span class="text-[11px] font-bold text-gray-700 dark:text-zinc-300">Exclude from subscriptions (مخفی از ساب)</span>
+	<span class="relative inline-flex items-center">
+		<input type="checkbox" id="input-exclude-sub"  class="sr-only peer">
+		<span class="w-8 h-4 bg-gray-200 rounded-full peer dark:bg-zinc-700 peer-checked:bg-purple-500 transition-colors"></span>
+		<span class="absolute top-[2px] right-[2px] w-3 h-3 bg-white rounded-full transition-transform peer-checked:-translate-x-4"></span>
+	</span>
+</label>
+									</div>
 								</div>
 							</div>
 							<div class="p-4 bg-gray-50/70 dark:bg-amoled-input/30 border border-gray-200/70 dark:border-amoled-border rounded-xl space-y-3">
-								<label class="text-xs font-black text-gray-700 dark:text-zinc-200 flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-amber-500"></span>امنیت اتصال</label>
+								<label class="text-xs font-black text-gray-700 dark:text-zinc-200 flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-red-500"></span>فیلتر محتوا</label>
+								<div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+									<label class="flex items-center justify-between gap-3 p-2.5 rounded-lg border border-gray-200 dark:border-amoled-border bg-white dark:bg-slate-900 cursor-pointer">
+	<span class="text-[11px] font-bold text-gray-700 dark:text-zinc-300">🔞 مسدودسازی سایت‌های غیراخلاقی</span>
+	<span class="relative inline-flex items-center">
+		<input type="checkbox" id="input-block-porn"  class="sr-only peer">
+		<span class="w-8 h-4 bg-gray-200 rounded-full peer dark:bg-zinc-700 peer-checked:bg-red-500 transition-colors"></span>
+		<span class="absolute top-[2px] right-[2px] w-3 h-3 bg-white rounded-full transition-transform peer-checked:-translate-x-4"></span>
+	</span>
+</label>
+									<label class="flex items-center justify-between gap-3 p-2.5 rounded-lg border border-gray-200 dark:border-amoled-border bg-white dark:bg-slate-900 cursor-pointer">
+	<span class="text-[11px] font-bold text-gray-700 dark:text-zinc-300">🚫 مسدودسازی تبلیغات اینترنتی</span>
+	<span class="relative inline-flex items-center">
+		<input type="checkbox" id="input-block-ads"  class="sr-only peer">
+		<span class="w-8 h-4 bg-gray-200 rounded-full peer dark:bg-zinc-700 peer-checked:bg-amber-500 transition-colors"></span>
+		<span class="absolute top-[2px] right-[2px] w-3 h-3 bg-white rounded-full transition-transform peer-checked:-translate-x-4"></span>
+	</span>
+</label>
+								</div>
+							</div>
+						</div>
+						<div id="tab-stream" class="user-tab-panel hidden space-y-4">
+							<div class="p-4 bg-gray-50/70 dark:bg-amoled-input/30 border border-gray-200/70 dark:border-amoled-border rounded-xl space-y-3">
 								<div>
-									<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">فینگرپرینت TLS</label>
-									<select id="fingerprint-select" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-semibold text-gray-700 dark:text-zinc-300 cursor-pointer shadow-sm">
-										<option value="chrome">🌐 Chrome</option>
+									<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">Transmission</label>
+									<select id="input-transmission" disabled class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-semibold text-gray-800 dark:text-zinc-100 shadow-sm opacity-80">
+										<option value="ws" selected>WebSocket</option>
+									</select>
+									<p class="mt-1 text-[10px] font-medium text-gray-500 dark:text-zinc-400">XHTTP روی ورکر کلودفلر اجرا نمی‌شه (نیاز به سرور HTTP/2 با نشست مشترک داره)، برای همین فقط WebSocket فعاله.</p>
+								</div>
+								<div>
+									<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">Host (هدر WebSocket؛ خالی = دامنه‌ی همین پنل)</label>
+									<input type="text" id="input-ws-host" dir="ltr" spellcheck="false" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-mono font-semibold text-gray-800 dark:text-zinc-100 shadow-sm">
+								</div>
+								<div>
+									<div class="flex items-center justify-between mb-1">
+										<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400">Path (پیشوند مسیر؛ بعدش مسیر اختصاصی هر کاربر اضافه می‌شه)</label>
+										<button type="button" onclick="alisRandomWsPath()" class="text-[10px] font-bold text-blue-600 dark:text-blue-400">🎲 تصادفی</button>
+									</div>
+									<input type="text" id="input-ws-path" dir="ltr" spellcheck="false" maxlength="80" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-mono font-semibold text-gray-800 dark:text-zinc-100 shadow-sm">
+								</div>
+							</div>
+							<div class="p-4 bg-gray-50/70 dark:bg-amoled-input/30 border border-gray-200/70 dark:border-amoled-border rounded-xl space-y-3">
+								<label class="flex items-center justify-between gap-3 cursor-pointer select-none">
+									<span class="text-xs font-black text-gray-700 dark:text-zinc-200 flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-cyan-500"></span>Sockopt</span>
+									<span class="relative inline-flex items-center">
+										<input type="checkbox" id="input-sockopt-toggle" onchange="toggleSockoptBox(this.checked)" class="sr-only peer">
+										<span class="w-9 h-5 bg-gray-200 rounded-full peer dark:bg-zinc-700 peer-checked:bg-cyan-600 transition-colors"></span>
+										<span class="absolute top-[2px] right-[2px] w-4 h-4 bg-white rounded-full transition-transform peer-checked:-translate-x-4"></span>
+									</span>
+								</label>
+								<p class="text-[10px] font-medium text-gray-500 dark:text-zinc-400">فقط روی خروجی Sing-box اثر داره؛ گزینه‌های سمت سرور (TProxy، Proxy Protocol، Congestion و...) توی ورکر کلودفلر معنی ندارن و نیومدن.</p>
+								<div id="sockopt-box" class="hidden space-y-2">
+									<label class="flex items-center justify-between gap-3 p-2.5 rounded-lg border border-gray-200 dark:border-amoled-border bg-white dark:bg-slate-900 cursor-pointer">
+	<span class="text-[11px] font-bold text-gray-700 dark:text-zinc-300">TCP Fast Open</span>
+	<span class="relative inline-flex items-center">
+		<input type="checkbox" id="input-sockopt-tfo"  class="sr-only peer">
+		<span class="w-8 h-4 bg-gray-200 rounded-full peer dark:bg-zinc-700 peer-checked:bg-cyan-500 transition-colors"></span>
+		<span class="absolute top-[2px] right-[2px] w-3 h-3 bg-white rounded-full transition-transform peer-checked:-translate-x-4"></span>
+	</span>
+</label>
+									<label class="flex items-center justify-between gap-3 p-2.5 rounded-lg border border-gray-200 dark:border-amoled-border bg-white dark:bg-slate-900 cursor-pointer">
+	<span class="text-[11px] font-bold text-gray-700 dark:text-zinc-300">Multipath TCP</span>
+	<span class="relative inline-flex items-center">
+		<input type="checkbox" id="input-sockopt-mptcp"  class="sr-only peer">
+		<span class="w-8 h-4 bg-gray-200 rounded-full peer dark:bg-zinc-700 peer-checked:bg-cyan-500 transition-colors"></span>
+		<span class="absolute top-[2px] right-[2px] w-3 h-3 bg-white rounded-full transition-transform peer-checked:-translate-x-4"></span>
+	</span>
+</label>
+									<div>
+										<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">Route Mark (فقط لینوکس/اندروید روت)</label>
+										<input type="number" id="input-sockopt-mark" min="0" step="1" value="0" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-semibold text-gray-800 dark:text-zinc-100 shadow-sm">
+									</div>
+								</div>
+							</div>
+						</div>
+						<div id="tab-security" class="user-tab-panel hidden space-y-4">
+							<div class="p-4 bg-gray-50/70 dark:bg-amoled-input/30 border border-gray-200/70 dark:border-amoled-border rounded-xl space-y-3">
+								<label class="text-xs font-black text-gray-700 dark:text-zinc-200 flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-emerald-500"></span>Security: TLS (روی پورت‌های TLS)</label>
+								<p class="text-[10px] font-medium text-gray-500 dark:text-zinc-400">Reality توی ورکر کلودفلر ممکن نیست (سرور باید خودش دست‌دهی TLS رو بسازه)، برای همین فقط TLS هست. روی پورت‌های بدون TLS (۸۰ و...) این تنظیمات اعمال نمی‌شن.</p>
+								<div>
+									<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">SNI (خالی = دامنه‌ی همین پنل)</label>
+									<input type="text" id="input-sni" dir="ltr" spellcheck="false" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-mono font-semibold text-gray-800 dark:text-zinc-100 shadow-sm">
+								</div>
+								<div>
+									<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">uTLS (فینگرپرینت)</label>
+									<select id="fingerprint-select" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-semibold text-gray-800 dark:text-zinc-100 shadow-sm cursor-pointer">
+										<option value="chrome" selected>🌐 Chrome</option>
 										<option value="firefox">🦊 Firefox</option>
 										<option value="safari">🧭 Safari</option>
 										<option value="ios">📱 iOS</option>
@@ -5638,30 +5443,43 @@ const HTML_TEMPLATES = {
 										<option value="qq">💬 QQ Browser</option>
 										<option value="random">🎲 Random</option>
 										<option value="randomized">🎭 Dynamic</option>
-										<option value="unsafe" selected>🚀 Unsafe (پیشنهادی)</option>
+										<option value="unsafe">🚀 Unsafe</option>
 									</select>
 								</div>
-								<div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-									<label class="flex items-center justify-between gap-3 p-2.5 rounded-lg border border-gray-200 dark:border-amoled-border bg-white dark:bg-slate-900 cursor-pointer">
-										<span class="text-[11px] font-bold text-gray-700 dark:text-zinc-300">🔞 مسدودسازی سایت‌های غیراخلاقی</span>
-										<span class="relative inline-flex items-center">
-											<input type="checkbox" id="input-block-porn" class="sr-only peer">
-											<span class="w-8 h-4 bg-gray-200 rounded-full peer dark:bg-zinc-700 peer-checked:bg-red-500 transition-colors"></span>
-											<span class="absolute top-[2px] right-[2px] w-3 h-3 bg-white rounded-full transition-transform peer-checked:-translate-x-4"></span>
-										</span>
-									</label>
-									<label class="flex items-center justify-between gap-3 p-2.5 rounded-lg border border-gray-200 dark:border-amoled-border bg-white dark:bg-slate-900 cursor-pointer">
-										<span class="text-[11px] font-bold text-gray-700 dark:text-zinc-300">🚫 مسدودسازی تبلیغات اینترنتی</span>
-										<span class="relative inline-flex items-center">
-											<input type="checkbox" id="input-block-ads" class="sr-only peer">
-											<span class="w-8 h-4 bg-gray-200 rounded-full peer dark:bg-zinc-700 peer-checked:bg-amber-500 transition-colors"></span>
-											<span class="absolute top-[2px] right-[2px] w-3 h-3 bg-white rounded-full transition-transform peer-checked:-translate-x-4"></span>
-										</span>
-									</label>
+								<div>
+									<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">ALPN (هیچکدوم = پیش‌فرض کلاینت)</label>
+									<div class="flex flex-wrap gap-2">
+										<label class="flex items-center gap-2 px-3 py-2 rounded-lg border border-gray-200 dark:border-amoled-border bg-white dark:bg-slate-900 cursor-pointer"><input type="checkbox" id="input-alpn-h3"  style="accent-color:#16a34a"><span class="text-[11px] font-mono font-bold text-gray-700 dark:text-zinc-300">h3</span></label><label class="flex items-center gap-2 px-3 py-2 rounded-lg border border-gray-200 dark:border-amoled-border bg-white dark:bg-slate-900 cursor-pointer"><input type="checkbox" id="input-alpn-h2"  style="accent-color:#16a34a"><span class="text-[11px] font-mono font-bold text-gray-700 dark:text-zinc-300">h2</span></label><label class="flex items-center gap-2 px-3 py-2 rounded-lg border border-gray-200 dark:border-amoled-border bg-white dark:bg-slate-900 cursor-pointer"><input type="checkbox" id="input-alpn-http11"  style="accent-color:#16a34a"><span class="text-[11px] font-mono font-bold text-gray-700 dark:text-zinc-300">http/1.1</span></label>
+									</div>
+								</div>
+							</div>
+							<div class="p-4 bg-gray-50/70 dark:bg-amoled-input/30 border border-gray-200/70 dark:border-amoled-border rounded-xl space-y-3">
+								<label class="text-xs font-black text-gray-700 dark:text-zinc-200 flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-fuchsia-500"></span>ECH</label>
+								<div>
+									<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">ECH config list (فرمت داینامیک: دامنه+DoH)</label>
+									<input type="text" id="input-ech-config" dir="ltr" spellcheck="false" placeholder="cloudflare-ech.com+https://dns.alidns.com/dns-query" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-mono font-semibold text-gray-800 dark:text-zinc-100 shadow-sm">
+									<p class="mt-1 text-[10px] font-medium text-gray-500 dark:text-zinc-400">پشت کلودفلر فقط حالت داینامیک جواب می‌ده (کلید محلی با دست‌دهی کلودفلر جور درنمیاد).</p>
+								</div>
+								<select onchange="if(this.value) document.getElementById('input-ech-config').value=this.value" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-semibold text-gray-800 dark:text-zinc-100 shadow-sm cursor-pointer">
+									<option value="">Preset combination…</option>
+									<option value="cloudflare-ech.com+https://dns.alidns.com/dns-query">AliDNS · dns.alidns.com (پیشنهادی)</option>
+									<option value="cloudflare-ech.com+https://8.8.8.8/dns-query">Google DoH · 8.8.8.8</option>
+									<option value="cloudflare-ech.com+https://1.1.1.1/dns-query">Cloudflare DoH · 1.1.1.1</option>
+									<option value="cloudflare-ech.com+https://doh.pub/dns-query">DNSPod · doh.pub</option>
+								</select>
+							</div>
+							<div class="p-4 bg-gray-50/70 dark:bg-amoled-input/30 border border-gray-200/70 dark:border-amoled-border rounded-xl space-y-3">
+								<label class="text-xs font-black text-gray-700 dark:text-zinc-200 flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-amber-500"></span>اعتبارسنجی گواهی سرور (اختیاری)</label>
+								<div>
+									<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">Pinned Peer Cert SHA-256 (هش hex، چندتا با کاما)</label>
+									<input type="text" id="input-pin-sha256" dir="ltr" spellcheck="false" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-mono font-semibold text-gray-800 dark:text-zinc-100 shadow-sm">
+								</div>
+								<div>
+									<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">Verify Peer Cert By Name</label>
+									<input type="text" id="input-verify-name" dir="ltr" spellcheck="false" placeholder="example.com" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-mono font-semibold text-gray-800 dark:text-zinc-100 shadow-sm">
 								</div>
 							</div>
 						</div>
-						
 						<div id="tab-ports-network" class="user-tab-panel hidden space-y-4">
 							<div class="p-4 bg-gray-50/70 dark:bg-amoled-input/30 border border-gray-200/70 dark:border-amoled-border rounded-xl space-y-3">
 								<h4 class="text-xs font-black text-gray-700 dark:text-zinc-300 flex items-center gap-1.5">
@@ -5700,9 +5518,9 @@ const HTML_TEMPLATES = {
 										<span>آی‌پی‌های تمیز کلودفلر (Clean IPs)</span>
 									</h4>
 									<div class="flex items-center gap-1.5">
-										<button type="button" onclick="openIpScannerModal()" class="px-2.5 py-1 bg-transparent border-2 border-sky-500 text-sky-600 dark:text-sky-500 hover:bg-sky-50 dark:hover:bg-sky-900/20 rounded-md text-[11px] font-bold transition flex items-center gap-1 shadow-sm">
-											<svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
-											<span>اسکنر آی‌پی</span>
+										<button type="button" onclick="alisSiteIp()" class="px-2.5 py-1 bg-transparent border-2 border-sky-500 text-sky-600 dark:text-sky-500 hover:bg-sky-50 dark:hover:bg-sky-900/20 rounded-md text-[11px] font-bold transition flex items-center gap-1 shadow-sm">
+											<svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3l1.9 5.6 5.6 1.9-5.6 1.9L12 18l-1.9-5.6-5.6-1.9 5.6-1.9z"></path></svg>
+											<span>آیپی سایت</span>
 										</button>
 										<button type="button" onclick="openIpSelectorModal()" class="px-2.5 py-1 bg-transparent border-2 border-amber-500 text-amber-600 dark:text-amber-500 hover:bg-amber-50 dark:hover:bg-amber-900/20 rounded-md text-[11px] font-bold transition flex items-center gap-1 shadow-sm">
 											<svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10"></path></svg>
@@ -5721,7 +5539,7 @@ const HTML_TEMPLATES = {
 										</div>
 									</div>
 									<label class="relative inline-flex items-center cursor-pointer select-none">
-										<input type="checkbox" id="input-auto-rotate-ip-toggle" class="sr-only peer" checked>
+										<input type="checkbox" id="input-auto-rotate-ip-toggle" class="sr-only peer">
 										<div class="w-9 h-5 bg-gray-300 peer-focus:outline-none rounded-full peer dark:bg-zinc-700 peer-checked:bg-emerald-600 transition-colors after:content-[''] after:absolute after:top-[2px] after:right-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-transform peer-checked:after:-translate-x-[16px]"></div>
 									</label>
 								</div>
@@ -5731,7 +5549,7 @@ const HTML_TEMPLATES = {
 								<div class="flex items-center justify-between p-4 cursor-pointer" onclick="document.getElementById('input-frag-toggle').click()">
 									<div class="flex items-center gap-2.5">
 										<div class="w-8 h-8 rounded-xl bg-blue-500/10 dark:bg-blue-500/20 border border-blue-500/30 flex items-center justify-center text-blue-600 dark:text-blue-400 font-bold shadow-sm">
-											<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
+											<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3l1.9 5.6 5.6 1.9-5.6 1.9L12 18l-1.9-5.6-5.6-1.9 5.6-1.9z"></path></svg>
 										</div>
 										<div>
 											<span class="text-xs font-black text-gray-900 dark:text-zinc-100 flex items-center gap-1.5">
@@ -5853,13 +5671,8 @@ const HTML_TEMPLATES = {
 										<label class="block text-[10px] font-bold text-gray-500 dark:text-zinc-400 mb-1">TLS Mask (Custom SNI / Host)</label>
 										<input type="text" id="input-tls-mask" placeholder="www.speedtest.net" dir="ltr" class="w-full px-3 py-2 bg-gray-50 dark:bg-amoled-input border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-1 focus:ring-purple-500 text-[10px] font-mono text-gray-800 dark:text-zinc-100 placeholder-gray-400">
 									</div>
-									<div>
-										<label class="block text-[10px] font-bold text-gray-500 dark:text-zinc-400 mb-1">ECH (فرمت: SNI+DoH)</label>
-										<input type="text" id="input-ech-config" placeholder="cloudflare-ech.com+https://8.8.8.8/dns-query" dir="ltr" class="w-full px-3 py-2 bg-gray-50 dark:bg-amoled-input border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-mono text-gray-800 dark:text-zinc-100">
-										<button type="button" onclick="document.getElementById('input-ech-config').value='cloudflare-ech.com+https://8.8.8.8/dns-query'" class="mt-1 text-[10px] font-bold text-fuchsia-600 dark:text-fuchsia-400">⚡ پر کردن با پیش‌فرض (Cloudflare ECH + Google DoH)</button>
-									</div>
 									<button type="button" onclick="fillPatternihaValues()" class="w-full py-2 bg-transparent border-2 border-purple-500 text-purple-600 dark:text-purple-500 hover:bg-purple-50 dark:hover:bg-purple-900/20 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 mt-1 shadow-sm">
-										<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
+										<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3l1.9 5.6 5.6 1.9-5.6 1.9L12 18l-1.9-5.6-5.6-1.9 5.6-1.9z"></path></svg>
 										<span>پر کردن خودکار مقادیر بهینه ساز Patterniha</span>
 									</button>
 								</div>
@@ -5868,15 +5681,11 @@ const HTML_TEMPLATES = {
 						</div>
 						
 						<div id="tab-proxy-settings" class="user-tab-panel hidden space-y-4">
-							<div class="p-3 bg-red-50/80 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 rounded-xl flex items-start gap-2 shadow-sm">
-							<svg class="w-4 h-4 text-red-500 flex-shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"></path></svg>
-							<span class="text-[11px] font-bold text-red-700 dark:text-red-400 leading-relaxed">سایت‌هایی مثل <span class="text-emerald-600 dark:text-emerald-400 font-black">ChatGPT</span>، <span class="text-amber-600 dark:text-amber-400 font-black">Claude</span> و <span class="text-purple-600 dark:text-purple-400 font-black">Speedtest</span> پشت کلودفلر هستند؛ برای باز کردن این سایت‌ها حتماً باید <span class="text-blue-600 dark:text-blue-400 font-black">پـروکـسـی</span> تنظیم کنید.</span>
-						</div>
 
 						<div class="p-4 bg-sky-50/50 dark:bg-sky-950/20 border border-sky-200/60 dark:border-sky-900/40 rounded-xl flex flex-col gap-3 shadow-sm">
 							<div class="flex items-center justify-between">
 								<div class="flex items-center gap-2">
-									<svg class="w-4 h-4 text-sky-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
+									<svg class="w-4 h-4 text-sky-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3l1.9 5.6 5.6 1.9-5.6 1.9L12 18l-1.9-5.6-5.6-1.9 5.6-1.9z"></path></svg>
 									<div>
 										<span class="text-xs font-black text-gray-800 dark:text-zinc-200">تست اتصال مستقیم (بدون پروکسی)</span>
 										<span class="text-[10px] text-gray-500 dark:text-zinc-400 block font-normal mt-0.5">تست ارتباط شما با کلودفلر و کلودفلر با نت آزاد</span>
@@ -5894,7 +5703,7 @@ const HTML_TEMPLATES = {
 								</div>
 							</div>
 							<button type="button" id="test-direct-btn" onclick="testDirectPing()" class="w-full py-2 bg-transparent border-2 border-sky-500 text-sky-600 dark:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-900/20 rounded-lg text-xs font-bold transition shadow-sm flex items-center justify-center gap-1">
-								<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
+								<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3l1.9 5.6 5.6 1.9-5.6 1.9L12 18l-1.9-5.6-5.6-1.9 5.6-1.9z"></path></svg>
 								<span>تست اتصال مستقیم</span>
 							</button>
 						</div>
@@ -5934,10 +5743,6 @@ const HTML_TEMPLATES = {
 											<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
 											<span>تست پـروکـسـی</span>
 										</button>
-										<button type="button" onclick="openProxySelectorModal()" class="w-full py-2.5 bg-transparent border-2 border-amber-500 text-amber-600 dark:text-amber-500 hover:bg-amber-50 dark:hover:bg-amber-900/20 rounded-lg text-xs font-bold transition shadow-sm flex items-center justify-center gap-1">
-											<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10"></path></svg>
-											<span>مخزن پـروکـسـی</span>
-										</button>
 									</div>
 									<div class="flex items-center justify-between gap-2 p-3.5 bg-sky-50/80 dark:bg-amoled-input/30 border border-sky-500/40 dark:border-amoled-border rounded-xl shadow-sm">
 										<div class="flex items-center gap-2 flex-shrink-0">
@@ -5960,32 +5765,9 @@ const HTML_TEMPLATES = {
 										</div>
 										<span class="text-[10px] text-indigo-600 dark:text-indigo-500 font-medium">روشن = هم IPv4 هم IPv6 مجازن (گوشی خودش انتخاب می‌کنه) / خاموش = فقط IPv4</span>
 									</div>
-									<div class="flex items-center justify-between p-3.5 bg-emerald-50/80 dark:bg-amoled-input/30 border border-emerald-500/40 dark:border-amoled-border rounded-xl shadow-sm">
-										<div class="flex items-center gap-2">
-											<svg class="w-4 h-4 text-emerald-600 dark:text-emerald-500 animate-pulse" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
-											<div>
-												<span class="text-xs font-black text-emerald-800 dark:text-emerald-400">تعویض خودکار پـروکـسـی (پیشنهادی)</span>
-												<span class="text-[10px] text-emerald-600 dark:text-emerald-500 block font-medium">جایگزینی هوشمند در صورت قطع شدن پروکسی</span>
-											</div>
-										</div>
-										<label class="relative inline-flex items-center cursor-pointer select-none">
-											<input type="checkbox" id="input-auto-rotate-user-proxy" class="sr-only peer">
-											<div class="w-8 h-4 bg-gray-300 peer-focus:outline-none rounded-full peer dark:bg-zinc-700 peer-checked:bg-emerald-600 transition-colors after:content-[''] after:absolute after:top-[2px] after:right-[2px] after:bg-white after:rounded-full after:h-3 after:w-3 after:transition-transform peer-checked:after:-translate-x-[16px]"></div>
-										</label>
-									</div>
 								</div>
 							</div>
 							
-							<div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-								<button type="button" onclick="toggleDonateModal(true)" class="py-2.5 px-3 bg-transparent border-2 border-red-500 text-red-600 dark:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 shadow-sm">
-									<svg class="w-4 h-4 text-red-500" fill="currentColor" viewBox="0 0 24 24"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3 9.24 3 10.91 3.81 12 5.08 13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
-									<span>اهدای پـروکـسـی شخصی</span>
-								</button>
-								<button type="button" onclick="copyScannerCode('bash <(curl -sL https://raw.githubusercontent.com/Alireza58310/old-new/refs/heads/main/bezan/zeus/zeus-relay.sh | tr -d &quot;\\\\r&quot;)', this)" class="py-2.5 px-3 bg-transparent border-2 border-blue-500 text-blue-600 dark:text-blue-500 hover:bg-blue-50 dark:hover:bg-blue-900/20 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 shadow-sm">
-									<svg class="w-4 h-4 text-blue-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"></path></svg>
-									<span>دستور ساخت پروکسی</span>
-								</button>
-							</div>
 						</div>
 					</div>
 				</div>
@@ -6047,168 +5829,6 @@ const HTML_TEMPLATES = {
 		</div>
 	</div>
 </div>
-<div id="ip-scanner-modal" class="fixed inset-0 z-[65] flex items-center justify-center p-4 bg-black/60 opacity-0 pointer-events-none transition-all duration-300 ease-out">
-	<div class="w-full max-w-lg bg-white dark:bg-amoled-card border border-gray-200 dark:border-amoled-border rounded-md shadow-xl overflow-hidden transition-all transform duration-300 opacity-0 scale-95 ease-out flex flex-col max-h-[90vh]">
-		<div class="px-6 py-4 border-b border-gray-150 dark:border-amoled-border flex justify-between items-center bg-gray-50 dark:bg-zinc-900/50 flex-shrink-0">
-			<h3 class="font-bold text-gray-900 dark:text-zinc-100 text-sm flex items-center gap-2">
-				<svg class="w-4 h-4 text-sky-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path></svg>
-				اسکنر اختصاصی آی‌پی تمیز
-			</h3>
-			<button type="button" onclick="toggleIpScannerModal(false)" class="p-1.5 rounded-md bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 text-red-600 dark:text-red-500 hover:bg-red-100 dark:hover:bg-red-900/50 transition-all duration-200 shadow-sm">
-				<svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
-			</button>
-		</div>
-		<div class="p-5 space-y-4 overflow-y-auto flex-1">
-			<!-- Mobile Section (Pydroid 3) -->
-			<div class="border border-green-200 dark:border-green-900/50 bg-green-50/50 dark:bg-green-900/10 rounded-md p-4 shadow-sm">
-				<div class="flex items-center gap-2 mb-2">
-					<svg class="w-5 h-5 text-green-600 dark:text-green-500" fill="currentColor" viewBox="0 0 24 24"><path d="M17.523 15.3414c-.5511 0-.9993-.4486-.9993-.9997s.4482-.9993.9993-.9993c.5511 0 .9993.4482.9993.9993.0004.5511-.4482.9997-.9993.9997m-11.046 0c-.5511 0-.9993-.4486-.9993-.9997s.4482-.9993.9993-.9993c.5511 0 .9993.4482.9993.9993 0 .5511-.4482.9997-.9993.9997m11.4045-6.02L19.695 6.183c.1568-.2716.0637-.6182-.2079-.7754-.2716-.1564-.6183-.0633-.775.2082l-1.8584 3.2185c-1.3853-.6328-2.9697-.9881-4.6644-.9881-1.6946 0-3.279.3553-4.664.9881L5.6664 5.6158c-.1567-.2715-.5038-.3646-.775-.2082-.2716.1572-.3647.5038-.2079.7754l1.8136 3.1385C2.963 11.2384 1.1571 14.5422 1 18.4234h22c-.1572-3.8812-1.963-7.185-5.4955-9.102"/></svg>
-					<h4 class="font-black text-sm text-green-700 dark:text-green-400">کاربران موبایل (Pydroid 3)</h4>
-				</div>
-				<p class="text-[11px] text-gray-600 dark:text-gray-400 mb-3 leading-relaxed font-medium">
-					اپلیکیشن <a href="https://play.google.com/store/apps/details?id=ru.iiec.pydroid3" target="_blank" class="text-blue-500 hover:text-blue-600 dark:text-blue-400 font-bold underline">Pydroid 3</a> را نصب کنید. از منوی کناری برنامه وارد بخش <b>Terminal</b> شوید و کد زیر را اجرا کنید؛ سپس آدرس <code class="bg-white dark:bg-zinc-800 px-1 py-0.5 rounded text-blue-500 font-bold shadow-sm" dir="ltr">http://127.0.0.1:8000</code> را در مرورگر باز کنید.
-				</p>
-				<div class="flex flex-col gap-2">
-					<div class="w-full bg-gray-100 dark:bg-amoled-input border border-gray-300 dark:border-amoled-border rounded-md p-2.5 text-[10px] font-mono text-left text-gray-800 dark:text-zinc-300 break-all select-all overflow-x-auto whitespace-pre-wrap max-h-24 overflow-y-auto" dir="ltr">python -c "import urllib.request; req = urllib.request.Request('https://raw.githubusercontent.com/Alireza58310/old-new/refs/heads/main/bezan/zeus/zeus-scanner.txt', headers={'User-Agent': 'Mozilla/5.0'}); exec(urllib.request.urlopen(req).read().decode('utf-8').split('---PYTH' + 'ON---')[1].split('---POWERSHELL---')[0].strip())"</div>
-					<button type="button" onclick="copyScannerCode('python -c &quot;import urllib.request; req = urllib.request.Request(\\'https://raw.githubusercontent.com/Alireza58310/old-new/refs/heads/main/bezan/zeus/zeus-scanner.txt\\', headers={\\'User-Agent\\': \\'Mozilla/5.0\\'}); exec(urllib.request.urlopen(req).read().decode(\\'utf-8\\').split(\\'---PYTH\\' + \\'ON---\\')[1].split(\\'---POWERSHELL---\\')[0].strip())&quot;', this)" class="w-full flex items-center justify-center gap-1.5 py-2 bg-white dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 text-gray-600 dark:text-zinc-300 hover:bg-gray-50 dark:hover:bg-zinc-700/80 rounded text-xs font-bold transition shadow-sm">
-						<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"></path></svg>
-						<span>کپی کد Pydroid</span>
-					</button>
-				</div>
-			</div>
-			<div class="border border-blue-200 dark:border-blue-900/50 bg-blue-50/50 dark:bg-blue-900/10 rounded-md p-4 shadow-sm">
-				<div class="flex items-center gap-2 mb-2">
-					<svg class="w-5 h-5 text-blue-600 dark:text-blue-500" fill="currentColor" viewBox="0 0 24 24"><path d="M0 3.449L9.75 2.1v9.451H0m10.949-9.602L24 0v11.4H10.949M0 12.6h9.75v9.451L0 20.699M10.949 12.6H24V24l-13.051-1.801"/></svg>
-					<h4 class="font-black text-sm text-blue-700 dark:text-blue-400">کاربران ویندوز (CMD)</h4>
-				</div>
-				<p class="text-[11px] text-gray-600 dark:text-gray-400 mb-3 leading-relaxed font-medium">
-					محیط <code class="font-bold">CMD</code> (Command Prompt) را در ویندوز باز کنید و کد زیر را برای اجرای اسکنر در آن پیست کنید و اینتر بزنید.
-				</p>
-				<div class="flex flex-col gap-2">
-					<div class="w-full bg-gray-100 dark:bg-amoled-input border border-gray-300 dark:border-amoled-border rounded-md p-2.5 text-[10px] font-mono text-left text-gray-800 dark:text-zinc-300 break-all select-all overflow-x-auto whitespace-pre-wrap max-h-24 overflow-y-auto" dir="ltr">powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13; $wc = New-Object System.Net.WebClient; $wc.Encoding = [System.Text.Encoding]::UTF8; $text = ($wc.DownloadString('https://raw.githubusercontent.com/Alireza58310/old-new/refs/heads/main/bezan/zeus/zeus-scanner.txt') -split '---POWERSHELL---')[1].Trim(); [IO.File]::WriteAllText('alis-scanner.ps1', $text, [System.Text.Encoding]::UTF8); .\alis-scanner.ps1"</div>
-					<button type="button" onclick="copyScannerCode('powershell -ExecutionPolicy Bypass -Command &quot;[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13; $wc = New-Object System.Net.WebClient; $wc.Encoding = [System.Text.Encoding]::UTF8; $text = ($wc.DownloadString(\\'https://raw.githubusercontent.com/Alireza58310/old-new/refs/heads/main/bezan/zeus/zeus-scanner.txt\\') -split \\'---POWERSHELL---\\')[1].Trim(); [IO.File]::WriteAllText(\\'alis-scanner.ps1\\', $text, [System.Text.Encoding]::UTF8); .\\\\alis-scanner.ps1&quot;', this)" class="w-full flex items-center justify-center gap-1.5 py-2 bg-white dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 text-gray-600 dark:text-zinc-300 hover:bg-gray-50 dark:hover:bg-zinc-700/80 rounded text-xs font-bold transition shadow-sm">
-						<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"></path></svg>
-						<span>کپی کد CMD</span>
-					</button>
-				</div>
-			</div>
-		</div>
-		<div class="p-4 border-t border-gray-150 dark:border-amoled-border bg-gray-50 dark:bg-zinc-900/50 flex-shrink-0">
-			<button type="button" onclick="toggleIpScannerModal(false)" class="w-full py-2.5 bg-transparent border-2 border-red-700 text-red-700 hover:bg-red-900/20 hover:text-red-800 dark:border-red-700 dark:text-red-500 dark:hover:bg-red-900/40 dark:hover:text-red-400 font-bold rounded-md text-xs transition shadow-sm">بستن صفحه</button>
-		</div>
-	</div>
-</div>
-<div id="proxy-selector-modal" class="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/60  opacity-0 pointer-events-none transition-all duration-300 ease-out">
-	<div class="w-full max-w-md bg-white dark:bg-amoled-card border border-gray-200 dark:border-amoled-border rounded-md shadow-xl overflow-hidden transition-all transform duration-300 opacity-0 scale-95 ease-out">
-		<div class="px-6 py-4 border-b border-gray-150 dark:border-amoled-border flex justify-between items-center bg-gray-50 dark:bg-zinc-900/50">
-			<h3 class="font-bold text-gray-900 dark:text-zinc-100 text-sm">مخزن پـروکـسـی‌های آی‌پی ثابت</h3>
-			<button type="button" onclick="toggleProxySelectorModal(false)" class="p-1.5 rounded-md bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 text-red-600 dark:text-red-500 hover:bg-red-100 dark:hover:bg-red-900/50 transition-all duration-200 shadow-sm">
-				<svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
-			</button>
-		</div>
-		<div class="p-5 space-y-4">
-			<div class="p-4 bg-green-50 dark:bg-green-900/10 border border-green-200 dark:border-green-500/30 rounded-md relative">
-				<h4 class="text-[13px] font-black text-green-700 dark:text-green-400 mb-2 flex items-center gap-1.5">
-					<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z"></path></svg>
-					پـروکـسـی‌های اختصاصی (VIP)
-				</h4>
-				<p class="text-[10px] text-green-600/80 dark:text-green-500/70 mb-3 leading-relaxed font-medium">
-					پـروکـسـی‌های اهدایی از طرف کاربران. کیفیت بالا و بدون نیاز به اسکن.
-				</p>
-				<div class="flex flex-col sm:flex-row gap-2">
-					<select id="vip-country-select" class="flex-1 px-3 py-2 bg-white dark:bg-amoled-input border border-green-200 dark:border-green-800/50 rounded-md text-xs focus:outline-none focus:ring-2 focus:ring-green-500 text-gray-700 dark:text-zinc-300 cursor-pointer">
-						<option value="">در حال بررسی مخزن...</option>
-					</select>
-					<button type="button" onclick="loadVipProxy()" id="vip-fetch-btn" class="sm:w-auto w-full px-4 py-2 bg-transparent border-2 border-green-600 text-green-700 hover:bg-green-900/20 hover:text-green-800 dark:border-green-500 dark:text-green-500 dark:hover:bg-green-900/40 dark:hover:text-green-400 font-bold rounded-md text-xs transition shadow-sm disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap" disabled>
-						دریافت
-					</button>
-				</div>
-			</div>
-			<div class="relative py-1 flex items-center justify-center">
-				<span class="absolute w-full border-t border-gray-200 dark:border-zinc-800"></span>
-				<span class="bg-white dark:bg-amoled-card px-3 text-[10px] font-bold text-gray-400 relative">یا اسکن عمومی</span>
-			</div>
-			<div class="p-4 bg-gray-50 dark:bg-zinc-900/40 border border-gray-200 dark:border-amoled-border rounded-md">
-				<h4 class="text-[13px] font-black text-gray-700 dark:text-zinc-300 mb-2 flex items-center gap-1.5">
-					<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 01-9 9m9-9a9 9 0 00-9-9m9 9H3m9 9a9 9 0 01-9-9m9 9c1.657 0 3-4.03 3-9s-1.343-9-3-9m0 18c-1.657 0-3-4.03-3-9s1.343-9 3-9m-9 9a9 9 0 019-9"></path></svg>
-					پـروکـسـی های عمومی
-				</h4>
-				<p class="text-[10px] text-gray-500 dark:text-zinc-500 mb-3 leading-relaxed font-medium">
-					جستجو در منابع رایگان؛ به دلیل نیاز به تست کیفیت زمان‌بر است.
-				</p>
-				<div id="proxy-loading-state" class="text-center text-[11px] text-blue-500 font-bold hidden my-3 whitespace-pre-line leading-relaxed">
-					در حال اسکن...
-				</div>
-				<div id="proxy-selection-form" class="flex flex-col gap-2">
-					<select id="proxy-country-select" class="w-full px-3 py-2 bg-white dark:bg-amoled-input border border-gray-300 dark:border-zinc-700 rounded-md text-xs focus:outline-none focus:ring-2 focus:ring-blue-500 text-gray-700 dark:text-zinc-300 cursor-pointer">
-						<option value="">در حال آماده‌سازی...</option>
-					</select>
-					<button type="button" onclick="fetchAndLoadProxy()" id="proxy-fetch-btn" class="w-full py-2.5 bg-transparent border-2 border-blue-600 text-blue-700 hover:bg-blue-900/20 hover:text-blue-800 dark:border-blue-500 dark:text-blue-500 dark:hover:bg-blue-900/40 dark:hover:text-blue-400 font-bold rounded-md text-xs transition shadow-sm disabled:opacity-50 disabled:cursor-not-allowed" disabled>
-						شروع اسکن و یافتن پـروکـسـی
-					</button>
-				</div>
-			</div>
-			<div class="pt-1">
-				<button type="button" onclick="toggleProxySelectorModal(false)" class="w-full py-2.5 bg-transparent border-2 border-red-700 text-red-700 hover:bg-red-900/20 hover:text-red-800 dark:border-red-700 dark:text-red-500 dark:hover:bg-red-900/40 dark:hover:text-red-400 font-bold rounded-md text-xs transition shadow-sm">انصراف و بستن</button>
-			</div>
-		</div>
-	</div>
-</div>
-<div id="donate-modal" class="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/60  opacity-0 pointer-events-none transition-all duration-300 ease-out">
-	<div class="w-full max-w-sm bg-white dark:bg-amoled-card border border-gray-200 dark:border-amoled-border rounded-md shadow-xl overflow-hidden transition-all transform duration-300 opacity-0 scale-95 ease-out" id="donate-modal-card">
-		<div class="px-6 py-4 border-b border-gray-150 dark:border-amoled-border flex justify-between items-center bg-gray-50 dark:bg-zinc-900/50">
-			<h3 class="font-bold text-gray-900 dark:text-zinc-100 text-sm flex items-center gap-1.5"><svg class="w-4 h-4 text-emerald-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v13m0-13V6a2 2 0 112 2h-2zm0 0V5.5A2.5 2.5 0 109.5 8H12zm-7 4h14M5 12a2 2 0 110-4h14a2 2 0 110 4M5 12v7a2 2 0 002 2h10a2 2 0 002-2v-7"></path></svg> اهدای پـروکـسـی</h3>
-			<button type="button" onclick="toggleDonateModal(false)" class="p-1.5 rounded-md bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 text-red-600 dark:text-red-500 hover:bg-red-100 dark:hover:bg-red-900/50 transition-all duration-200 shadow-sm">
-				<svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
-			</button>
-		</div>
-		<div class="p-6 space-y-4">
-			<p class="text-[11px] text-gray-600 dark:text-zinc-400 leading-relaxed font-medium">
-				اگر سرور دارید میتونید با دکمه <span class="text-blue-600 dark:text-blue-400 font-black">«ساخت پـروکـسـی شخصی»</span> یک پـروکـسـی بسازید و اهدا کنید به پروژه
-			</p>
-			<div>
-				<input type="text" id="donate-proxy-input" placeholder="user:pass@ip:port" dir="ltr" class="w-full px-3 py-2.5 bg-gray-50 dark:bg-amoled-input border border-gray-300 dark:border-amoled-border rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 text-xs font-mono text-left text-gray-900 dark:text-zinc-100 transition">
-			</div>
-			<div class="w-full text-center">
-				<span id="donate-result" class="inline-block mt-1 text-[11px] font-bold transition-colors break-words leading-relaxed empty:hidden"></span>
-			</div>
-			<div class="pt-2 flex gap-3">
-				<button type="button" onclick="toggleDonateModal(false)" class="flex-1 py-2 bg-transparent border-2 border-red-700 text-red-700 hover:bg-red-900/20 hover:text-red-800 dark:border-red-700 dark:text-red-500 dark:hover:bg-red-900/40 dark:hover:text-red-400 font-bold rounded-md text-xs transition shadow-sm">لغو</button>
-				<button type="button" id="donate-submit-btn" onclick="testAndDonateProxy()" class="flex-1 py-2 bg-transparent border-2 border-green-600 text-green-700 hover:bg-green-900/20 hover:text-green-800 dark:border-green-500 dark:text-green-500 dark:hover:bg-green-900/40 dark:hover:text-green-400 font-bold rounded-md text-xs transition shadow-sm">تست و اهدا</button>
-			</div>
-		</div>
-	</div>
-</div>
-<div id="support-modal" class="fixed inset-0 z-[105] flex items-center justify-center p-4 bg-black/60  opacity-0 pointer-events-none transition-all duration-300 ease-out">
-	<div class="w-full max-w-md bg-white dark:bg-amoled-card border border-red-500/50 rounded-md shadow-2xl overflow-hidden p-6 text-center transition-all transform duration-300 opacity-0 scale-95 ease-out">
-		<div class="inline-flex items-center justify-center w-16 h-16 rounded-full bg-red-100 dark:bg-red-900/30 text-red-500 mb-4 shadow-inner">
-			<svg class="w-8 h-8 animate-pulse" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-				<path stroke-linecap="round" stroke-linejoin="round" d="M21 8.25c0-2.485-2.099-4.5-4.688-4.5-1.935 0-3.597 1.126-4.312 2.733-.715-1.607-2.377-2.733-4.313-2.733C5.1 3.75 3 5.765 3 8.25c0 7.22 9 12 9 12s9-4.78 9-12z" />
-			</svg>
-		</div>
-		<h3 class="font-black text-xl text-gray-900 dark:text-white mb-3">حمایت از زئــوس</h3>
-		<p class="text-sm text-gray-600 dark:text-gray-400 mb-6 leading-relaxed font-medium">
-			این پروژه متن باز و رایگان است. برای تضمین پایداری و ادامه مسیر توسعه، نیازمند همراهی و حمایت شما عزیزان هستم. هرگونه حمایت شما، انگیزه من را برای ارائه امکانات بهتر دوچندان می‌کند. ❤️
-		</p>
-		<div class="space-y-3">
-			<a href="https://donatonion.ir-aaaaaaaaaa.workers.dev/" target="_blank" class="w-full py-3 bg-transparent border-2 border-orange-500 text-orange-600 hover:bg-orange-50 dark:border-orange-500/60 dark:text-orange-400 dark:hover:bg-orange-500/10 font-bold rounded-md text-sm transition duration-300 shadow-sm flex items-center justify-center gap-2">
-				<svg class="w-5 h-5" fill="currentColor" viewBox="0 0 24 24"><path d="M12 2a10 10 0 100 20 10 10 0 000-20zm0 18a8 8 0 110-16 8 8 0 010 16zm-.75-3.25h1.5v-1.5h-1.5v1.5zm0-3.5h1.5v-3h-1.5v3z"/></svg>
-				حمایت مالی (رمز ارز)
-			</a>
-			<a href="https://t.me/boost/aaaaaaaaaa" target="_blank" class="w-full py-3 bg-transparent border-2 border-blue-500 text-blue-600 hover:bg-blue-50 dark:border-blue-500/60 dark:text-blue-400 dark:hover:bg-blue-500/10 font-bold rounded-md text-sm transition duration-300 shadow-sm flex items-center justify-center gap-2">
-				<svg class="w-5 h-5" fill="currentColor" viewBox="0 0 24 24"><path d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z"/></svg>
-				کانال تلگرام
-			</a>
-			<a href="https://github.com/aaaaaaaaaa" target="_blank" class="w-full py-3 bg-transparent border-2 border-gray-600 text-gray-700 hover:bg-gray-100 dark:border-gray-500 dark:text-gray-300 dark:hover:bg-zinc-800 font-bold rounded-md text-sm transition duration-300 shadow-sm flex items-center justify-center gap-2">
-				<svg class="w-5 h-5" fill="currentColor" viewBox="0 0 24 24"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>
-				گیتهاب 
-			</a>
-		</div>
-			<button onclick="toggleSupportModal(false)" class="mt-4 w-full py-2.5 bg-transparent text-red-500 hover:text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:text-red-300 dark:hover:bg-red-900/20 font-bold rounded-md text-sm transition duration-300">
-				بستن
-			</button>
-		</div>
-	</div>
 	<div id="settings-modal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60  opacity-0 pointer-events-none transition-all duration-300 ease-out">
 		<div class="w-full max-w-md bg-white dark:bg-amoled-card border border-gray-200 dark:border-amoled-border rounded-md shadow-xl overflow-hidden transition-all transform duration-300 opacity-0 scale-95 ease-out flex flex-col max-h-[90vh]">
 			<div class="px-6 py-4 border-b border-gray-150 dark:border-amoled-border flex justify-between items-center bg-gray-50 dark:bg-zinc-900/50">
@@ -6254,18 +5874,6 @@ const HTML_TEMPLATES = {
 				<div class="pt-4 border-t-2 border-gray-300 dark:border-zinc-700 flex items-center justify-between">
 					<div class="flex items-center gap-2">
 						<span class="text-sm font-bold text-gray-800 dark:text-zinc-200 flex items-center gap-1.5">
-							<svg class="w-4 h-4 text-green-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
-							آپدیت خودکار پـنـل
-						</span>
-					</div>
-					<label class="relative inline-flex items-center cursor-pointer select-none">
-						<input type="checkbox" id="auto-update-toggle" onchange="handleAutoUpdateToggle(this)" class="sr-only peer">
-						<div class="w-11 h-6 bg-gray-300 peer-focus:outline-none rounded-full peer dark:bg-zinc-700 peer-checked:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:right-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-green-600"></div>
-					</label>
-				</div>
-				<div class="pt-4 border-t-2 border-gray-300 dark:border-zinc-700 flex items-center justify-between">
-					<div class="flex items-center gap-2">
-						<span class="text-sm font-bold text-gray-800 dark:text-zinc-200 flex items-center gap-1.5">
 							<svg class="w-4 h-4 text-indigo-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z"></path></svg>
 							پس زمینه متحرک و افکت موس
 						</span>
@@ -6289,82 +5897,10 @@ const HTML_TEMPLATES = {
 						<button type="button" onclick="changeAdminPassword()" id="change-pwd-btn" class="w-full py-2 bg-transparent border-2 border-green-600 text-green-700 hover:bg-green-900/20 hover:text-green-800 dark:border-green-500 dark:text-green-500 dark:hover:bg-green-900/40 dark:hover:text-green-400 font-semibold rounded-md text-xs transition-all shadow-sm">تغییر رمز عبور</button>
 					</div>
 				</div>
-				<div class="pt-4 border-t-2 border-gray-300 dark:border-zinc-700">
-					<h4 class="text-sm font-bold mb-3 text-gray-800 dark:text-zinc-200">💾 پشتیبان‌گیری و بازیابی</h4>
-					<div class="grid grid-cols-2 gap-3">
-						<button type="button" onclick="exportUsersBackup()" class="py-2.5 bg-transparent border-2 border-orange-500 text-orange-600 hover:bg-orange-50 dark:text-orange-400 dark:border-orange-500/60 dark:hover:bg-orange-500/10 rounded-md text-xs font-bold transition flex items-center justify-center gap-1.5 shadow-sm">
-							<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"></path></svg> پشتیبان گیری
-						</button>
-						<button type="button" onclick="triggerImportBackup()" class="py-2.5 bg-transparent border-2 border-blue-500 text-blue-600 hover:bg-blue-50 dark:text-blue-400 dark:border-blue-500/60 dark:hover:bg-blue-500/10 rounded-md text-xs font-bold transition flex items-center justify-center gap-1.5 shadow-sm">
-							<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path></svg> بازیابی
-						</button>
-					</div>
-					<input type="file" id="backup-file-input" onchange="importUsersBackup(event)" accept=".json" class="hidden">
-				</div>
 				<div class="pt-4 flex gap-3">
 					<button type="button" onclick="toggleSettingsModal(false)" class="flex-1 py-2 bg-transparent border-2 border-red-700 text-red-700 hover:bg-red-900/20 hover:text-red-800 dark:border-red-700 dark:text-red-500 dark:hover:bg-red-900/40 dark:hover:text-red-400 font-bold rounded-md text-sm transition shadow-sm">انصراف</button>
 					<button type="button" onclick="saveSettings()" id="save-settings-btn" class="flex-1 py-2 bg-transparent border-2 border-green-600 text-green-700 hover:bg-green-900/20 hover:text-green-800 dark:border-green-500 dark:text-green-500 dark:hover:bg-green-900/40 dark:hover:text-green-400 font-medium rounded-md text-sm transition">ذخیره تنظیمات</button>
 				</div>
-			</div>
-		</div>
-	</div>
-<div id="update-modal" class="fixed inset-0 z-[90] flex items-center justify-center p-4 bg-black/60  opacity-0 pointer-events-none transition-all duration-300 ease-out">
-	<div class="w-full max-w-md bg-white dark:bg-amoled-card border border-gray-200 dark:border-amoled-border rounded-md shadow-2xl overflow-hidden p-6 text-center transition-all transform duration-300 opacity-0 scale-95 ease-out">
-		<div class="inline-flex items-center justify-center w-16 h-16 rounded-full bg-blue-100 dark:bg-blue-900/30 text-blue-500 mb-4 shadow-inner">
-			<svg class="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
-		</div>
-		<h3 class="font-black text-xl text-gray-900 dark:text-white mb-2">بروزرسانی پـنـل</h3>
-		<p id="update-modal-text" class="text-sm text-gray-600 dark:text-gray-400 mb-6 leading-relaxed font-medium">
-			نسخه جدید در دسترس است. اگر آپدیت خودکار جواب نداد، حتماً از طریق لینک زیر آپدیت دستی را انجام دهید.
-		</p>
-		<div class="space-y-3">
-			<button onclick="applyUpdate()" class="w-full py-3.5 bg-transparent border-2 border-green-600 text-green-700 hover:bg-green-900/20 hover:text-green-800 dark:border-green-500 dark:text-green-500 dark:hover:bg-green-900/40 dark:hover:text-green-400 font-black rounded-md text-sm transition duration-300 shadow-sm flex items-center justify-center gap-2">
-				<svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"></path></svg>
-				آپدیت خودکار (توصیه شده)
-			</button>
-			<div class="relative py-2">
-				<div class="absolute inset-0 flex items-center">
-					<div class="w-full border-t border-gray-200 dark:border-zinc-800"></div>
-				</div>
-				<div class="relative flex justify-center text-xs">
-					<span class="bg-white dark:bg-amoled-card px-2 text-gray-400">یا</span>
-				</div>
-			</div>
-			<a href="https://t.me/aaaaaaaaaa_BOT" target="_blank" class="w-full py-3.5 bg-orange-50 dark:bg-orange-950/30 hover:bg-orange-100 dark:hover:bg-orange-900/50 text-orange-600 dark:text-orange-500 border border-orange-300 dark:border-orange-500 font-bold rounded-md text-sm transition duration-300 shadow-sm flex items-center justify-center gap-2">
-				<svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-					<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"></path>
-				</svg>
-				آپدیت از طریق ربات
-			</a>
-		</div>
-		<button onclick="toggleUpdateModal(false)" class="mt-5 w-full py-3.5 bg-transparent border-2 border-red-700 text-red-700 hover:bg-red-900/20 hover:text-red-800 dark:border-red-700 dark:text-red-500 dark:hover:bg-red-900/40 dark:hover:text-red-400 font-bold rounded-md text-sm transition duration-300 shadow-sm flex items-center justify-center">
-			انصراف
-		</button>
-	</div>
-</div>
-	<div id="token-modal" class="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/70 opacity-0 pointer-events-none transition-opacity duration-200 ease-out">
-		<div id="token-modal-card" class="w-full max-w-md bg-white dark:bg-amoled-card border border-gray-200 dark:border-amoled-border rounded-md shadow-2xl p-6 transform transition-all scale-95 opacity-0 duration-200">
-			<div class="flex justify-between items-center mb-6">
-				<div class="flex items-center gap-2">
-					<div class="w-2.5 h-2.5 rounded-full bg-orange-500"></div>
-					<h3 class="text-lg font-bold text-gray-900 dark:text-white">تنظیم توکن کلودفلر</h3>
-				</div>
-				<button onclick="toggleTokenModal(false)" class="p-1.5 rounded-md bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 text-red-600 dark:text-red-500 hover:bg-red-100 dark:hover:bg-red-900/50 transition-all duration-200 shadow-sm">
-					<svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
-				</button>
-			</div>
-			<div class="mb-5 p-3 bg-orange-50 dark:bg-orange-900/20 border border-orange-200 dark:border-orange-800/50 rounded-md text-xs leading-relaxed text-orange-800 dark:text-orange-300 font-medium">
-				توکن کلودفلر شما در این پـنـل ذخیره نشده است. برای فعال‌سازی آپدیت خودکار از داخل پـنـل، لطفاً توکن خود را دریافت کرده و در کادر زیر وارد کنید.
-			</div>
-			<a href="https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_kv_storage%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22d1%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22workers_subdomain%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_analytics%22%2C%22type%22%3A%22read%22%7D%5D&accountId=*&zoneId=all&name=Alis-Deployer-Token" target="_blank" class="flex items-center justify-center gap-2 w-full py-3 bg-[#d94800] hover:bg-[#e35802] text-white font-bold rounded-md text-sm transition duration-300 mb-4 shadow-md shadow-orange-500/20">
-				<svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"></path></svg>
-				دریافت توکن کلودفلر
-			</a>
-			<div class="space-y-4">
-				<input type="password" id="update-token-input" placeholder="توکن را اینجا وارد کنید" class="w-full px-4 py-3 bg-gray-50 dark:bg-amoled-input border border-gray-300 dark:border-amoled-border rounded-md focus:outline-none focus:ring-2 focus:ring-orange-500 text-sm font-mono text-center text-gray-900 dark:text-zinc-100 transition" dir="auto">
-				<button id="submit-token-btn" onclick="submitTokenForUpdate()" class="w-full py-3 bg-transparent border-2 border-green-600 text-green-700 hover:bg-green-900/20 hover:text-green-800 dark:border-green-500 dark:text-green-500 dark:hover:bg-green-900/40 dark:hover:text-green-400 font-bold rounded-md text-sm transition duration-300 shadow-lg">
-					ثبت و آپدیت پـنـل
-				</button>
 			</div>
 		</div>
 	</div>
@@ -6385,20 +5921,6 @@ const HTML_TEMPLATES = {
 		</button>
 	</div>
 </div>
-	<div id="update-success-modal" class="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/60  opacity-0 pointer-events-none transition-all duration-300 ease-out">
-		<div class="w-full max-w-md bg-white dark:bg-amoled-card border border-green-600/50 rounded-md shadow-2xl overflow-hidden p-6 text-center transition-all transform duration-300 opacity-0 scale-95 ease-out">
-			<div class="inline-flex items-center justify-center w-16 h-16 rounded-full bg-green-100 dark:bg-green-900/30 text-green-600 mb-4 shadow-inner">
-				<svg class="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M5 13l4 4L19 7"></path></svg>
-			</div>
-			<h3 class="font-black text-xl text-gray-900 dark:text-white mb-2">آپدیت موفقیت‌آمیز</h3>
-			<p class="text-sm text-gray-600 dark:text-gray-400 mb-6 leading-relaxed font-medium">
-				آپدیت موفق بود لطفا صفحه را 10 ثانیه دیگر رفرش کنید تا نسخه جدید لود شود
-			</p>
-			<button onclick="sessionStorage.setItem('zeus_last_update', Date.now()); window.location.href = window.location.pathname + '?t=' + Date.now()" class="w-full py-3.5 bg-transparent border-2 border-green-600 text-green-700 hover:bg-green-900/20 hover:text-green-800 dark:border-green-500 dark:text-green-500 dark:hover:bg-green-900/40 dark:hover:text-green-400 font-black rounded-md text-sm transition duration-300 shadow-lg">
-				رفرش صفحه
-			</button>
-		</div>
-	</div>
 ${COMMON_TOAST_HTML}
 <div id="custom-confirm-modal" class="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/60  opacity-0 pointer-events-none transition-all duration-300 ease-out">
 	<div id="custom-confirm-card" class="w-full max-w-sm bg-white dark:bg-amoled-card border border-gray-200 dark:border-amoled-border rounded-md shadow-2xl overflow-hidden p-6 text-center transform transition-all scale-95 duration-300">
@@ -6421,15 +5943,7 @@ ${COMMON_TOAST_HTML}
 			} catch (e) {}
 			return await fetch(fallbackUrl, options);
 		}
-		async function fetchWithFallbackUIVIP(path, options = {}) {
-			const primaryUrl = 'https://hoplimit.shop/' + path;
-			const fallbackUrl = 'https://raw.githubusercontent.com/panel-zeus/Z-E-U-S/main/' + path;
-			try {
-				const res = await fetch(primaryUrl, options);
-				if (res.ok) return res;
-			} catch (e) {}
-			return await fetch(fallbackUrl, options);
-		}
+		
 		function showToast(message, type = 'success') {
 			const container = document.getElementById('toast-container');
 			const toast = document.createElement('div');
@@ -6593,7 +6107,7 @@ ${COMMON_TOAST_HTML}
 			if (lenInput) lenInput.value = p.len;
 			if (intInput) intInput.value = p.int;
 			if (btnEl) btnEl.classList.add('ring-2', 'ring-blue-500', 'border-blue-500', 'bg-blue-50/50', 'dark:bg-blue-950/40');
-			if (typeof showToast === 'function') showToast('⚡ تنظیمات فرگمنت ' + p.name + ' با موفقیت اعمال شد.', 'success');
+			if (typeof showToast === 'function') showToast('✦ تنظیمات فرگمنت ' + p.name + ' با موفقیت اعمال شد.', 'success');
 		};
 		
 		
@@ -6614,23 +6128,10 @@ ${COMMON_TOAST_HTML}
 			if (nameInput) nameInput.value = adj + '_' + noun + num;
 		};
 		/* مثل پرچمی که از روی کشور ثابت‌شده (IATA) ساخته می‌شه، نام کاربری پیش‌فرض هم از اسم انگلیسی همون کشور ساخته می‌شه */
-		window.autoFillUsernameFromCountry = function() {
-			const nameInput = document.getElementById('input-name');
-			if (!nameInput) return;
-			const cca2 = window._globalActiveCountry || '';
-			let base = '';
-			if (cca2 && typeof getCountryDisplayNameEn === 'function') {
-				const enName = getCountryDisplayNameEn(cca2);
-				base = (enName || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-			}
-			if (!base) {
-				const adjectives = ['swift','silent','crimson','golden','shadow','azure','lunar','solar','rapid','mystic'];
-				const nouns = ['falcon','tiger','wolf','phoenix','viper','hawk','dragon','panther','eagle','cobra'];
-				base = adjectives[Math.floor(Math.random() * adjectives.length)] + '_' + nouns[Math.floor(Math.random() * nouns.length)];
-			}
-			const num = Math.floor(100 + Math.random() * 900);
-			nameInput.value = base + num;
-		};
+		window.autoFillUsernameFromCountry = async function() {
+	var el = document.getElementById('input-name');
+	if (el) el.value = await alisSuggestName('inbound');
+};
 		window.handleProtocolChange = function(changedInput) {
 			const vlessCb = document.getElementById('input-proto-vless');
 			const trojanCb = document.getElementById('input-proto-trojan');
@@ -6664,20 +6165,16 @@ ${COMMON_TOAST_HTML}
 				updateSubmitBtnState('ایجاد اینباند', false);
 				document.getElementById('input-name').disabled = false;
 				document.getElementById('create-user-form').reset();
-				const trojanCb1 = document.getElementById('input-proto-trojan');
-				if (trojanCb1) trojanCb1.checked = false;
 				const cb443 = document.querySelector('input[name="ports"][value="443"]');
 				if (cb443) cb443.checked = true;
 				const cb80 = document.querySelector('input[name="ports"][value="80"]');
-				if (cb80) cb80.checked = true;
+				if (cb80) cb80.checked = false;
 				const fpSelect = document.getElementById('fingerprint-select');
-				if (fpSelect) fpSelect.value = 'unsafe';
+				if (fpSelect) fpSelect.value = 'chrome';
 				const bpCheck = document.getElementById('input-block-porn');
 				if (bpCheck) bpCheck.checked = false;
 				const baCheck = document.getElementById('input-block-ads');
 				if (baCheck) baCheck.checked = false;
-				const autoRotateUserProxyCheck = document.getElementById('input-auto-rotate-user-proxy');
-				if (autoRotateUserProxyCheck) autoRotateUserProxyCheck.checked = false;
 				const fragLenInput = document.getElementById('input-frag-len');
 				if (fragLenInput) fragLenInput.value = '200-3000';
 				const fragIntInput = document.getElementById('input-frag-int');
@@ -6699,10 +6196,7 @@ ${COMMON_TOAST_HTML}
 				alisEditingInboundId = 0;
 			}
 		}
-		function toggleUpdateModal(show, version = '') {
-			if (show && version) document.getElementById('update-modal-text').innerHTML = 'نسخه جدید (<b>v' + version + '</b>) در دسترس است.<br>اگر آپدیت خودکار عمل نکرد لطفا از ربات استفاده کنید.';
-			setModalState('update-modal', show);
-		}
+		
 		
 		
 		
@@ -6736,6 +6230,8 @@ ${COMMON_TOAST_HTML}
 		window.switchUserTab = function(tabId) {
 			const tabs = [
 				{ id: 'tab-user-info', btn: 'tab-btn-user-info' },
+				{ id: 'tab-stream', btn: 'tab-btn-stream' },
+				{ id: 'tab-security', btn: 'tab-btn-security' },
 				{ id: 'tab-ports-network', btn: 'tab-btn-ports-network' },
 				{ id: 'tab-proxy-settings', btn: 'tab-btn-proxy-settings' }
 			];
@@ -6772,22 +6268,20 @@ function openInboundCreate() {
 			const trojanCbC = document.getElementById('input-proto-trojan');
 			if (trojanCbC) trojanCbC.checked = false;
 			if (typeof window.autoFillUsernameFromCountry === 'function') window.autoFillUsernameFromCountry();
-			if (typeof window.autoFillCleanIps === 'function') window.autoFillCleanIps(2);
+			
 			const cb443 = document.querySelector('input[name="ports"][value="443"]');
 			if (cb443) cb443.checked = true;
 			const cb80 = document.querySelector('input[name="ports"][value="80"]');
-			if (cb80) cb80.checked = true;
+			if (cb80) cb80.checked = false;
 			const fpSelect = document.getElementById('fingerprint-select');
-			if (fpSelect) fpSelect.value = 'unsafe';
+			if (fpSelect) fpSelect.value = 'chrome';
 			const fragToggle = document.getElementById('input-frag-toggle');
-			if (fragToggle) fragToggle.checked = true;
-			window.toggleFragInputs(true);
+			if (fragToggle) fragToggle.checked = false;
+			window.toggleFragInputs(false);
 			const blockAdsToggle = document.getElementById('input-block-ads');
 			if (blockAdsToggle) blockAdsToggle.checked = false;
 			const enableDirectToggleReset = document.getElementById('input-enable-direct');
 			if (enableDirectToggleReset) enableDirectToggleReset.checked = true;
-			const autoRotateUserProxyCheck = document.getElementById('input-auto-rotate-user-proxy');
-			if (autoRotateUserProxyCheck) autoRotateUserProxyCheck.checked = false;
 			const userProxyToggle = document.getElementById('user-proxy-mode-toggle');
 			if (userProxyToggle) userProxyToggle.checked = true;
 			if (typeof window.toggleUserProxyMode === 'function') window.toggleUserProxyMode(true);
@@ -6805,7 +6299,7 @@ function openInboundCreate() {
 			document.getElementById('hidden-rotate-time').value = '';
 			document.getElementById('hidden-ip-operator').value = 'all';
 			document.getElementById('hidden-ip-count').value = '15';
-			var echIn = document.getElementById('input-ech-config'); if (echIn) echIn.value = '';
+			alisResetInboundExtra();
 			var advT = document.getElementById('input-advanced-settings-toggle'); if (advT) advT.checked = false;
 			window.toggleAdvancedSettingsInputs(false);
 			toggleModal(true);
@@ -6837,21 +6331,19 @@ function editInbound(id) {
 	document.getElementById('input-block-porn').checked = (user.block_porn === 1);
 	if (document.getElementById('input-enable-direct')) document.getElementById('input-enable-direct').checked = (user.enable_direct !== 0);
 	document.getElementById('input-block-ads').checked = (user.block_ads === 1);
-	const autoRotateUserProxyCheck = document.getElementById('input-auto-rotate-user-proxy');
-	if (autoRotateUserProxyCheck) autoRotateUserProxyCheck.checked = (user.auto_rotate_user_proxy === 1);
 	const hasFrag = Boolean(user.frag_len && user.frag_len !== "" && user.frag_int && user.frag_int !== "");
 	const fragToggle = document.getElementById('input-frag-toggle');
 	if (fragToggle) fragToggle.checked = hasFrag;
 	document.getElementById('input-frag-len').value = hasFrag ? user.frag_len : '200-3000';
 	document.getElementById('input-frag-int').value = hasFrag ? user.frag_int : '1-2';
 	window.toggleFragInputs(hasFrag);
-	const hasAdvancedSettings = Boolean(user.advanced_frag || user.cipher_suites || user.tls_mask || user.ech_config);
+	const hasAdvancedSettings = Boolean(user.advanced_frag || user.cipher_suites || user.tls_mask);
 	const advancedToggle = document.getElementById('input-advanced-settings-toggle');
 	if (advancedToggle) advancedToggle.checked = hasAdvancedSettings;
 	document.getElementById('input-advanced-frag').value = user.advanced_frag || '';
 	document.getElementById('input-cipher-suites').value = user.cipher_suites || '';
 	document.getElementById('input-tls-mask').value = user.tls_mask || '';
-	var echInp = document.getElementById('input-ech-config'); if (echInp) echInp.value = user.ech_config || '';
+	alisFillInboundExtra(user);
 	window.toggleAdvancedSettingsInputs(hasAdvancedSettings);
 	const userPorts = String(user.port || '').split(',').map(p => p.trim());
 	const predefinedPorts = [...tlsPorts, ...nonTlsPorts];
@@ -6900,6 +6392,7 @@ function editInbound(id) {
 	if (typeof window.renderProxyFieldsUI === 'function') window.renderProxyFieldsUI();
 	toggleModal(true);
 }
+/* ===================== اینباند / کاربر ===================== */
 /* ===================== اینباند / کاربر ===================== */
 window.allInbounds = [];
 window.currentSection = (function() { try { return localStorage.getItem('alis_section') === 'users' ? 'users' : 'inbounds'; } catch (e) { return 'inbounds'; } })();
@@ -6996,6 +6489,9 @@ function alisInboundCard(ib) {
 	if (ib.cipher_suites) chips += alisChip('CS', 'bg-gray-100 text-gray-700 dark:bg-zinc-800 dark:text-zinc-300');
 	if (ib.tls_mask) chips += alisChip('Mask: ' + alisEsc(ib.tls_mask), 'bg-gray-100 text-gray-700 dark:bg-zinc-800 dark:text-zinc-300');
 	if (ib.ech_config) chips += alisChip('ECH', 'bg-fuchsia-100 text-fuchsia-700 dark:bg-fuchsia-900/30 dark:text-fuchsia-300');
+	if (ib.ws_path) chips += alisChip('WS ' + alisEsc(ib.ws_path), 'bg-gray-100 text-gray-700 dark:bg-zinc-800 dark:text-zinc-300');
+	if (ib.alpn) chips += alisChip('ALPN ' + alisEsc(ib.alpn), 'bg-gray-100 text-gray-700 dark:bg-zinc-800 dark:text-zinc-300');
+	if (ib.exclude_sub === 1) chips += alisChip('مخفی از ساب', 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300');
 	if (ib.block_porn === 1) chips += alisChip('🔞 Block', 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300');
 	if (ib.block_ads === 1) chips += alisChip('🚫 Ads', 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300');
 	if (ib.user_ipv6_enabled === 1) chips += alisChip('IPv6', 'bg-cyan-100 text-cyan-700 dark:bg-cyan-900/30 dark:text-cyan-300');
@@ -7101,8 +6597,8 @@ function alisUserCard(r) {
 	return '<div class="bg-white dark:bg-amoled-card border border-gray-200 dark:border-amoled-border rounded-2xl p-4 shadow-sm hover:shadow-md transition' + (u.is_active === 0 ? ' opacity-80' : '') + '">' +
 		'<div class="flex items-start justify-between gap-3">' +
 		'<div class="min-w-0 flex items-center gap-2.5"><span class="w-2.5 h-2.5 rounded-full flex-shrink-0 ' + dot + '"></span><div class="min-w-0"><div class="text-sm font-black text-gray-900 dark:text-zinc-100 truncate">' + alisEsc(u.username) + '</div>' +
-		(u.note ? '<div class="text-[10px] text-gray-500 dark:text-zinc-400 truncate">' + alisEsc(u.note) + '</div>' : '') + '</div></div>' +
-		'<div class="flex items-center gap-1.5 flex-shrink-0">' + (u.online_count > 0 ? alisChip('⚡ ' + u.online_count, 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300') : '') + alisChip(st.label, st.cls) + '</div></div>' +
+		(u.note ? '<div class="text-[10px] text-gray-500 dark:text-zinc-400 truncate">' + alisEsc(u.note) + '</div>' : '') + (u.group_name ? '<div class="text-[10px] font-bold text-purple-600 dark:text-purple-400 truncate">👥 ' + alisEsc(u.group_name) + (u.hwid_limit > 0 ? ' · 📱 ' + (u.hwid_count || 0) + '/' + u.hwid_limit : '') + '</div>' : (u.hwid_limit > 0 ? '<div class="text-[10px] font-bold text-purple-600 dark:text-purple-400">📱 ' + (u.hwid_count || 0) + '/' + u.hwid_limit + '</div>' : '')) + '</div></div>' +
+		'<div class="flex items-center gap-1.5 flex-shrink-0">' + (u.online_count > 0 ? alisChip('● ' + u.online_count, 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300') : '') + alisChip(st.label, st.cls) + '</div></div>' +
 		'<div class="mt-3 grid grid-cols-1 sm:grid-cols-3 gap-3 text-[11px] text-gray-600 dark:text-zinc-300">' +
 		'<div><div class="flex justify-between mb-1"><span class="font-bold">حجم</span><span class="font-mono">' + volTxt + '</span></div><div class="h-1.5 rounded-full bg-gray-200 dark:bg-zinc-800 overflow-hidden"><div class="h-full rounded-full ' + barColor + '" style="width:' + st.pct.toFixed(1) + '%"></div></div></div>' +
 		'<div><div class="flex justify-between"><span class="font-bold">ریکوئست</span><span class="font-mono">' + reqTxt + '</span></div></div>' +
@@ -7117,6 +6613,7 @@ function alisUserCard(r) {
 		'<span class="flex-1"></span>' +
 		'<button type="button" onclick="editUserModal(\\'' + enc + '\\')" class="' + btn + 'border-emerald-400 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-900/20">✏️ ویرایش</button>' +
 		'<button type="button" onclick="toggleUserStatus(\\'' + enc + '\\')" title="' + (u.is_active === 0 ? 'فعال‌سازی' : 'غیرفعال‌سازی') + '" class="' + neutral + '">' + (u.is_active === 0 ? '▶️' : '⏸') + '</button>' +
+		'<button type="button" onclick="cloneUser(\\'' + enc + '\\')" title="کپی کاربر" class="' + neutral + '">📄</button>' +
 		'<button type="button" onclick="deleteUser(\\'' + enc + '\\')" title="حذف" class="' + btn + 'border-red-400 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20">🗑</button>' +
 		'</div></div>';
 }
@@ -7128,7 +6625,7 @@ function renderUsers() {
 	var f = (document.getElementById('user-filter') || {}).value || 'all';
 	var sort = (document.getElementById('user-sort') || {}).value || 'newest';
 	var rows = (window.allUsers || []).map(function(u) { return { u: u, st: alisUserState(u) }; });
-	if (q) rows = rows.filter(function(r) { return String(r.u.username).toLowerCase().indexOf(q) !== -1 || String(r.u.uuid || '').toLowerCase().indexOf(q) !== -1 || String(r.u.note || '').toLowerCase().indexOf(q) !== -1; });
+	if (q) rows = rows.filter(function(r) { return String(r.u.username).toLowerCase().indexOf(q) !== -1 || String(r.u.uuid || '').toLowerCase().indexOf(q) !== -1 || String(r.u.note || '').toLowerCase().indexOf(q) !== -1 || String(r.u.group_name || '').toLowerCase().indexOf(q) !== -1; });
 	if (f === 'active') rows = rows.filter(function(r) { return r.st.status === 'active'; });
 	else if (f === 'disabled') rows = rows.filter(function(r) { return r.st.status === 'disabled'; });
 	else if (f === 'online') rows = rows.filter(function(r) { return r.st.online; });
@@ -7182,9 +6679,12 @@ async function saveInbound(event) {
 	event.preventDefault();
 	var idleLabel = isEditMode ? 'ذخیره تغییرات' : 'ایجاد اینباند';
 	updateSubmitBtnState(isEditMode ? 'در حال ذخیره تغییرات...' : 'در حال ایجاد...', true);
-	var name = (document.getElementById('input-name').value || '').trim();
-	if (!name || name.length > 40) {
-		alert('⚠️ نام اینباند باید بین ۱ تا ۴۰ کاراکتر باشد!');
+	var gv = function(id) { var el = document.getElementById(id); return el ? String(el.value || '').trim() : ''; };
+	var gc = function(id) { var el = document.getElementById(id); return !!(el && el.checked); };
+	var host = window.location.hostname;
+	var name = gv('input-name');
+	if (!name || Array.from(name).length > 60) {
+		alert('⚠️ نام اینباند باید بین ۱ تا ۶۰ کاراکتر باشد!');
 		updateSubmitBtnState(idleLabel, false);
 		return;
 	}
@@ -7198,40 +6698,44 @@ async function saveInbound(event) {
 	}
 	var port = Array.from(new Set(checkedPorts)).join(',');
 	var tls = checkedPorts.some(function(p) { return tlsPorts.indexOf(p) !== -1; }) ? 'on' : 'off';
-	var isFragEnabled = document.getElementById('input-frag-toggle').checked;
-	var frag_len = isFragEnabled ? (document.getElementById('input-frag-len').value || '200-3000') : '';
-	var frag_int = isFragEnabled ? (document.getElementById('input-frag-int').value || '1-2') : '';
-	var userProxyMode = document.getElementById('user-proxy-mode-toggle') ? document.getElementById('user-proxy-mode-toggle').checked : false;
+	var isFragEnabled = gc('input-frag-toggle');
+	var frag_len = isFragEnabled ? (gv('input-frag-len') || '200-3000') : '';
+	var frag_int = isFragEnabled ? (gv('input-frag-int') || '1-2') : '';
+	var userProxyMode = gc('user-proxy-mode-toggle');
 	var userSocks5 = null;
 	if (userProxyMode && window.proxyFieldsData && window.proxyFieldsData.length > 0) {
 		var cleanProxies = window.proxyFieldsData.map(function(p) { return p ? p.trim() : ''; }).filter(function(p) { return p !== ''; });
 		if (cleanProxies.length === 1) userSocks5 = cleanProxies[0];
 		else if (cleanProxies.length > 1) userSocks5 = JSON.stringify(cleanProxies);
 	}
-	var isAdv = document.getElementById('input-advanced-settings-toggle') ? document.getElementById('input-advanced-settings-toggle').checked : false;
-	var val = function(id) { var el = document.getElementById(id); return (isAdv && el) ? el.value.trim() : ''; };
-	var selectedProtocols = [];
-	var cbV = document.getElementById('input-proto-vless');
-	var cbT = document.getElementById('input-proto-trojan');
-	if (!cbV || cbV.checked) selectedProtocols.push('vless');
-	if (cbT && cbT.checked) selectedProtocols.push('trojan');
-	if (selectedProtocols.length === 0) selectedProtocols.push('vless');
-	var iataOn = userProxyMode && document.getElementById('input-user-iata-toggle') && document.getElementById('input-user-iata-toggle').checked;
+	var isAdv = gc('input-advanced-settings-toggle');
+	var adv = function(id) { return isAdv ? gv(id) : ''; };
+	var sel = gv('input-protocol') || 'vless';
+	var protocols = sel === 'both' ? ['vless', 'trojan'] : [sel];
+	var alpnList = [];
+	if (gc('input-alpn-h3')) alpnList.push('h3');
+	if (gc('input-alpn-h2')) alpnList.push('h2');
+	if (gc('input-alpn-http11')) alpnList.push('http/1.1');
+	var sock = gc('input-sockopt-toggle') ? { tfo: gc('input-sockopt-tfo') ? 1 : 0, mptcp: gc('input-sockopt-mptcp') ? 1 : 0, mark: parseInt(gv('input-sockopt-mark'), 10) || 0 } : null;
+	var iataOn = userProxyMode && gc('input-user-iata-toggle');
 	var body = {
-		name: name, tls: tls, port: port, ips: document.getElementById('input-ips').value, fingerprint: document.getElementById('fingerprint-select').value,
-		block_porn: document.getElementById('input-block-porn').checked ? 1 : 0, block_ads: document.getElementById('input-block-ads').checked ? 1 : 0,
-		enable_direct: document.getElementById('input-enable-direct') ? (document.getElementById('input-enable-direct').checked ? 1 : 0) : 1,
+		name: name, tls: tls, port: port, ips: document.getElementById('input-ips').value, fingerprint: gv('fingerprint-select') || 'chrome',
+		block_porn: gc('input-block-porn') ? 1 : 0, block_ads: gc('input-block-ads') ? 1 : 0,
+		enable_direct: document.getElementById('input-enable-direct') ? (gc('input-enable-direct') ? 1 : 0) : 1,
 		frag_len: frag_len, frag_int: frag_int,
-		user_proxy_iata: iataOn ? ((document.getElementById('input-user-proxy-iata') && document.getElementById('input-user-proxy-iata').value.trim().toUpperCase()) || window.userProxyIata || null) : null,
-		user_ipv6_enabled: (document.getElementById('input-user-ipv6-toggle') && document.getElementById('input-user-ipv6-toggle').checked) ? 1 : 0,
+		user_proxy_iata: iataOn ? (gv('input-user-proxy-iata').toUpperCase() || window.userProxyIata || null) : null,
+		user_ipv6_enabled: gc('input-user-ipv6-toggle') ? 1 : 0,
 		user_socks5: userSocks5 || null,
 		auto_rotate_ip: parseInt(document.getElementById('hidden-auto-rotate').value) || 0,
 		rotate_time: parseInt(document.getElementById('hidden-rotate-time').value) || 0,
 		ip_operator: document.getElementById('hidden-ip-operator').value || 'all',
 		ip_count: parseInt(document.getElementById('hidden-ip-count').value) || 20,
-		auto_rotate_user_proxy: document.getElementById('input-auto-rotate-user-proxy') ? (document.getElementById('input-auto-rotate-user-proxy').checked ? 1 : 0) : 0,
-		advanced_frag: val('input-advanced-frag') || null, cipher_suites: val('input-cipher-suites') || null, tls_mask: val('input-tls-mask') || null, ech_config: val('input-ech-config') || null,
-		protocols: selectedProtocols
+		advanced_frag: adv('input-advanced-frag') || null, cipher_suites: adv('input-cipher-suites') || null, tls_mask: adv('input-tls-mask') || null,
+		ech_config: gv('input-ech-config') || null, protocols: protocols,
+		ws_host: gv('input-ws-host') || host, ws_path: gv('input-ws-path') || ('/' + window.alisRandHex(4)),
+		sni: gv('input-sni') || host, address: gv('input-address') || host, alpn: alpnList.join(','),
+		pin_sha256: gv('input-pin-sha256'), verify_name: gv('input-verify-name'), sockopt: sock,
+		sort_order: parseInt(gv('input-sort-order'), 10) || 0, exclude_sub: gc('input-exclude-sub') ? 1 : 0
 	};
 	var url = isEditMode ? '/api/inbounds/' + Number(alisEditingInboundId) : '/api/inbounds';
 	var ok = await alisApi(url, isEditMode ? 'PUT' : 'POST', body);
@@ -7246,8 +6750,10 @@ window.alisRandHex = function(n) { var a = new Uint8Array(n); crypto.getRandomVa
 window.alisGenUuid = function() { if (crypto.randomUUID) return crypto.randomUUID(); var h = window.alisRandHex(16); return h.slice(0, 8) + '-' + h.slice(8, 12) + '-4' + h.slice(13, 16) + '-a' + h.slice(17, 20) + '-' + h.slice(20, 32); };
 window.alisRandPass = function(n) { var chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'; var a = new Uint8Array(n); crypto.getRandomValues(a); var o = ''; for (var i = 0; i < n; i++) o += chars.charAt(a[i] % chars.length); return o; };
 window.alisFillOne = function(which) {
-	var el = document.getElementById(which === 'uuid' ? 'um-uuid' : (which === 'path' ? 'um-path' : 'um-password'));
-	if (el) el.value = which === 'uuid' ? window.alisGenUuid() : (which === 'path' ? window.alisRandHex(8) : window.alisRandPass(14));
+	var map = { uuid: 'um-uuid', path: 'um-path', pass: 'um-password', subid: 'um-subid' };
+	var el = document.getElementById(map[which] || 'um-password');
+	if (!el) return;
+	el.value = which === 'uuid' ? window.alisGenUuid() : (which === 'path' ? window.alisRandHex(8) : (which === 'subid' ? window.alisRandHex(8) : window.alisRandPass(14)));
 };
 window.alisQuick = function(id, v) { var el = document.getElementById(id); if (el) el.value = v; };
 window.toggleAutoResetInputs = function(on) {
@@ -7268,23 +6774,18 @@ function alisRenderInboundChecklist(selected) {
 		return '<label class="flex items-center gap-2 p-2 rounded-lg border border-gray-200 dark:border-amoled-border bg-white dark:bg-slate-900 cursor-pointer"><input type="checkbox" name="um-inb" value="' + Number(i.id) + '"' + (sel.indexOf(i.id) !== -1 ? ' checked' : '') + ' style="accent-color:#7c3aed"><span class="text-[11px] font-bold text-gray-800 dark:text-zinc-200 truncate">' + alisEsc(i.name) + (i.is_active === 0 ? ' (غیرفعال)' : '') + '</span></label>';
 	}).join('');
 }
-function openUserCreate() {
+async function openUserCreate(src) {
 	alisEditingUser = '';
-	document.getElementById('um-title').innerText = 'کاربر جدید';
-	document.getElementById('um-submit').innerText = 'ایجاد کاربر';
-	['um-username', 'um-note', 'um-limit', 'um-expiry', 'um-req-limit', 'um-ip-limit', 'um-auto-reset-vol', 'um-auto-reset-req'].forEach(function(id) { var el = document.getElementById(id); if (el) el.value = ''; });
-	document.getElementById('um-username').disabled = false;
-	document.getElementById('um-start-first').checked = false;
-	document.getElementById('um-auto-reset-toggle').checked = false;
-	window.toggleAutoResetInputs(false);
-	document.getElementById('um-inb-all').checked = true;
-	document.getElementById('um-max-inb').value = '0';
-	document.getElementById('um-active').checked = true;
-	alisRenderInboundChecklist([]);
-	toggleUserInboundMode(true);
-	window.alisFillOne('pass'); window.alisFillOne('uuid'); window.alisFillOne('path');
-	var w = document.getElementById('um-warn'); if (w) w.classList.add('hidden');
-	var tools = document.getElementById('um-edit-tools'); if (tools) tools.classList.add('hidden');
+	var $ = function(id) { return document.getElementById(id); };
+	$('um-title').innerText = src ? 'کپی کاربر' : 'کاربر جدید';
+	$('um-submit').innerText = 'ایجاد کاربر';
+	$('um-username').disabled = false;
+	alisFillUserForm(src || null);
+	$('um-username').value = await alisSuggestName('user');
+	window.alisFillOne('pass'); window.alisFillOne('uuid'); window.alisFillOne('path'); window.alisFillOne('subid');
+	var w = $('um-warn'); if (w) w.classList.add('hidden');
+	var tools = $('um-edit-tools'); if (tools) tools.classList.add('hidden');
+	var cb = $('um-clone-btn'); if (cb) cb.classList.add('hidden');
 	setModalState('user-edit-modal', true);
 }
 function editUserModal(encodedUsername) {
@@ -7292,32 +6793,18 @@ function editUserModal(encodedUsername) {
 	var u = (window.allUsers || []).find(function(x) { return x.username === username; });
 	if (!u) { alert('کاربر یافت نشد!'); return; }
 	alisEditingUser = username;
-	document.getElementById('um-title').innerText = 'ویرایش کاربر: ' + username;
-	document.getElementById('um-submit').innerText = 'ذخیره تغییرات';
-	var set = function(id, v) { var el = document.getElementById(id); if (el) el.value = (v === null || v === undefined) ? '' : v; };
-	set('um-username', username);
-	set('um-password', u.password || u.uuid || '');
-	set('um-uuid', u.uuid || '');
-	set('um-path', u.path_key || (u.uuid ? String(u.uuid).split('-')[4] : ''));
-	set('um-note', u.note || '');
-	set('um-limit', u.limit_gb || '');
-	set('um-expiry', u.expiry_days || '');
-	set('um-req-limit', u.limit_req || '');
-	set('um-ip-limit', (u.ip_limit !== undefined && u.ip_limit !== null) ? u.ip_limit : (u.max_connections || ''));
-	document.getElementById('um-start-first').checked = u.start_on_first_connect === 1;
-	var hasAuto = Boolean((u.auto_reset_vol_days > 0) || (u.auto_reset_req_days > 0));
-	document.getElementById('um-auto-reset-toggle').checked = hasAuto;
-	set('um-auto-reset-vol', u.auto_reset_vol_days > 0 ? u.auto_reset_vol_days : '');
-	set('um-auto-reset-req', u.auto_reset_req_days > 0 ? u.auto_reset_req_days : '');
-	window.toggleAutoResetInputs(hasAuto);
-	var all = u.inbound_mode === 'all';
-	document.getElementById('um-inb-all').checked = all;
-	alisRenderInboundChecklist(u.inbound_list || []);
-	toggleUserInboundMode(all);
-	set('um-max-inb', u.max_inbounds || 0);
-	document.getElementById('um-active').checked = u.is_active !== 0;
-	var w = document.getElementById('um-warn'); if (w) w.classList.remove('hidden');
-	var tools = document.getElementById('um-edit-tools'); if (tools) tools.classList.remove('hidden');
+	var $ = function(id) { return document.getElementById(id); };
+	$('um-title').innerText = 'ویرایش کاربر: ' + username;
+	$('um-submit').innerText = 'ذخیره تغییرات';
+	alisFillUserForm(u);
+	$('um-username').value = username;
+	$('um-password').value = u.password || u.uuid || '';
+	$('um-uuid').value = u.uuid || '';
+	$('um-path').value = u.path_key || (u.uuid ? String(u.uuid).split('-')[4] : '');
+	$('um-subid').value = u.sub_token || '';
+	var w = $('um-warn'); if (w) w.classList.remove('hidden');
+	var tools = $('um-edit-tools'); if (tools) tools.classList.remove('hidden');
+	var cb = $('um-clone-btn'); if (cb) cb.classList.remove('hidden');
 	setModalState('user-edit-modal', true);
 }
 function closeUserModal() { setModalState('user-edit-modal', false); }
@@ -7330,19 +6817,21 @@ async function saveUser(event) {
 	var isEdit = !!alisEditingUser;
 	var btn = document.getElementById('um-submit');
 	var username = (document.getElementById('um-username').value || '').trim();
-	if (!/^[a-zA-Z0-9_-]{1,32}$/.test(username)) { alert('⚠️ نام کاربری فقط می‌تونه شامل حروف انگلیسی، عدد، - و _ باشه (حداکثر ۳۲ کاراکتر)!'); return; }
+	if (!username || Array.from(username).length > 64 || /[\\u0000-\\u001f\\u007f\\/\\\\?#%]/.test(username)) { alert('⚠️ نام کاربری خالی یا بیشتر از ۶۴ کاراکتر یا شامل / \\\\ ? # % است (شکلک و فارسی مجازه)!'); return; }
 	var num = function(id) { var v = (document.getElementById(id).value || '').trim(); if (v === '') return null; var n = parseFloat(v); return n < 0 ? NaN : n; };
-	var limit = num('um-limit'), expiry = num('um-expiry'), reqLimit = num('um-req-limit'), ipLimit = num('um-ip-limit'), maxInb = num('um-max-inb');
-	if ([limit, expiry, reqLimit, ipLimit, maxInb].some(function(x) { return x !== null && isNaN(x); })) { alert('⚠️ مقدارهای عددی نمی‌تونن منفی باشن!'); return; }
+	var limit = num('um-limit'), expiry = num('um-expiry'), reqLimit = num('um-req-limit'), ipLimit = num('um-ip-limit'), maxInb = num('um-max-inb'), hwid = num('um-hwid');
+	if ([limit, expiry, reqLimit, ipLimit, maxInb, hwid].some(function(x) { return x !== null && isNaN(x); })) { alert('⚠️ مقدارهای عددی نمی‌تونن منفی باشن!'); return; }
 	var autoOn = document.getElementById('um-auto-reset-toggle').checked;
 	var arVol = autoOn ? (parseInt(document.getElementById('um-auto-reset-vol').value) || 0) : 0;
 	var arReq = autoOn ? (parseInt(document.getElementById('um-auto-reset-req').value) || 0) : 0;
 	if (autoOn && arVol <= 0 && arReq <= 0) { alert('⚠️ وقتی تمدید خودکار روشنه باید حداقل یکی از دو فیلد پر بشه!'); return; }
 	var all = document.getElementById('um-inb-all').checked;
 	var ids = Array.from(document.querySelectorAll('input[name="um-inb"]:checked')).map(function(cb) { return parseInt(cb.value, 10); });
+	var val = function(id) { return (document.getElementById(id).value || '').trim(); };
 	var body = {
-		username: username, password: (document.getElementById('um-password').value || '').trim() || undefined, uuid: (document.getElementById('um-uuid').value || '').trim() || undefined,
-		path_key: (document.getElementById('um-path').value || '').trim() || undefined, note: (document.getElementById('um-note').value || '').trim(),
+		username: username, password: val('um-password') || undefined, uuid: val('um-uuid') || undefined,
+		path_key: val('um-path') || undefined, sub_token: val('um-subid') || undefined, note: val('um-note'),
+		group_name: val('um-group'), host_override: val('um-host-override'), hwid_limit: hwid || 0, auto_renew: document.getElementById('um-auto-renew').checked ? 1 : 0,
 		limit_gb: limit, expiry_days: expiry, limit_req: reqLimit, ip_limit: ipLimit, max_inbounds: maxInb || 0,
 		start_on_first_connect: document.getElementById('um-start-first').checked ? 1 : 0, auto_reset_vol_days: arVol, auto_reset_req_days: arReq,
 		inbound_ids: all ? '*' : ids, is_active: document.getElementById('um-active').checked ? 1 : 0
@@ -7366,60 +6855,209 @@ async function copyUserConfigs(encodedUsername) {
 	}).catch(function() { alert('خطا در کپی کردن کانفیگ‌ها!'); });
 }
 /* ---------- بکاپ ---------- */
-async function exportUsersBackup() {
-	try {
-		var res = await fetch('/api/export');
-		if (!res.ok) throw new Error('export failed');
-		var backup = await res.json();
+
+
+
+
+async function alisCountryInfo() {
+	if (window._globalActiveCountry === undefined || window._globalActiveCountry === null) {
 		try {
-			var sRes = await fetch('/api/settings/bulk');
-			if (sRes.ok) backup.settings = await sRes.json();
+			var r = await fetch('/api/proxy-ip');
+			if (r.ok) {
+				var d = await r.json();
+				window._globalActiveCountry = d.country || '';
+				window._globalActiveIata = d.iata || '';
+			}
 		} catch (e) {}
-		var dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(backup, null, 2));
-		var a = document.createElement('a');
-		var now = new Date();
-		var pad = function(x) { return String(x).padStart(2, '0'); };
-		a.setAttribute('href', dataStr);
-		a.setAttribute('download', 'alis_backup_' + window.location.hostname + '_' + now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate()) + '_' + pad(now.getHours()) + '-' + pad(now.getMinutes()) + '.json');
-		document.body.appendChild(a);
-		a.click();
-		a.remove();
-	} catch (err) {
-		alert('❌ خطا در دریافت اطلاعات برای بک‌آپ.');
 	}
+	return window._globalActiveCountry || '';
 }
-function triggerImportBackup() {
-	document.getElementById('backup-file-input').click();
+// اینباند: مخفف دو حرفی کشور + شماره (nl1, nl2 ...)؛ کاربر: چهار حرف اول اسم انگلیسی کشور + شماره (neth1, neth2 ...)
+async function alisSuggestName(kind) {
+	var cc = String((await alisCountryInfo()) || '').toUpperCase().replace(/[^A-Z]/g, '');
+	var prefix;
+	if (kind === 'inbound') {
+		prefix = cc.length === 2 ? cc.toLowerCase() : 'ib';
+	} else {
+		var nm = (cc.length === 2 && typeof getCountryDisplayNameEn === 'function') ? getCountryDisplayNameEn(cc) : '';
+		prefix = String(nm || '').replace(/[^A-Za-z]/g, '').slice(0, 4).toLowerCase();
+		if (!prefix || prefix.toUpperCase() === cc) prefix = cc ? cc.toLowerCase() : 'user';
+	}
+	var used = {};
+	if (kind === 'inbound') (window.allInbounds || []).forEach(function(x) { used[String(x.name).toLowerCase()] = 1; });
+	else (window.allUsers || []).forEach(function(x) { used[String(x.username).toLowerCase()] = 1; });
+	for (var n = 1; n < 100000; n++) {
+		if (!used[prefix + n]) return prefix + n;
+	}
+	return prefix + Date.now();
 }
-async function importUsersBackup(event) {
-	var file = event.target.files[0];
-	if (!file) return;
-	var reader = new FileReader();
-	reader.onload = async function(e) {
-		try {
-			var parsed = JSON.parse(e.target.result);
-			var payload = Array.isArray(parsed) ? { users: parsed } : { inbounds: parsed.inbounds || [], users: parsed.users || [] };
-			var settings = (!Array.isArray(parsed) && parsed.settings) ? parsed.settings : null;
-			if (!Array.isArray(payload.users) || (payload.users.length === 0 && (payload.inbounds || []).length === 0)) {
-				alert('⚠️ فایل بک‌آپ معتبر نیست یا خالیه!');
-				return;
-			}
-			if (!(await customConfirm('بک‌آپ شامل ' + (payload.inbounds || []).length + ' اینباند و ' + payload.users.length + ' کاربر است. کاربرهایی که نام تکراری دارن نادیده گرفته می‌شن. ادامه بدم؟'))) return;
-			var res = await alisApi('/api/import', 'POST', payload);
-			if (!res) return;
-			if (settings && await customConfirm('⚙️ فایل بک‌آپ شامل تنظیمات پنل هم هست. تنظیمات هم بازیابی بشه؟')) {
-				try { await fetch('/api/settings/bulk', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ settings: settings }) }); } catch (err) {}
-			}
-			alert('✅ ' + res.inbounds + ' اینباند و ' + res.users + ' کاربر بازیابی شد' + (res.skipped ? ' (' + res.skipped + ' مورد رد شد)' : '') + '.');
-			setTimeout(function() { window.location.reload(); }, 1200);
-		} catch (err) {
-			alert('❌ خطا در خواندن یا پردازش فایل پشتیبان!');
-		} finally {
-			event.target.value = '';
-		}
-	};
-	reader.readAsText(file);
+function alisRandomWsPath() {
+	var el = document.getElementById('input-ws-path');
+	if (el) el.value = '/' + window.alisRandHex(4);
 }
+function toggleSockoptBox(on) {
+	var b = document.getElementById('sockopt-box');
+	if (b) b.classList.toggle('hidden', !on);
+}
+function syncProtocolBoxes() {
+	var sel = (document.getElementById('input-protocol') || {}).value || 'vless';
+	var v = document.getElementById('input-proto-vless');
+	var t = document.getElementById('input-proto-trojan');
+	if (v) v.checked = sel === 'vless' || sel === 'both';
+	if (t) t.checked = sel === 'trojan' || sel === 'both';
+}
+// مقدارهای پیش‌فرض بخش‌های جدید موقع ساخت اینباند (خالی‌ها با دامنه‌ی همین پنل پر می‌شن)
+function alisResetInboundExtra() {
+	var host = window.location.hostname;
+	var $ = function(id) { return document.getElementById(id); };
+	if ($('input-protocol')) $('input-protocol').value = 'vless';
+	syncProtocolBoxes();
+	if ($('input-address')) $('input-address').value = host;
+	if ($('input-ws-host')) $('input-ws-host').value = host;
+	if ($('input-sni')) $('input-sni').value = host;
+	alisRandomWsPath();
+	['input-alpn-h3', 'input-alpn-h2', 'input-alpn-http11', 'input-sockopt-toggle', 'input-sockopt-tfo', 'input-sockopt-mptcp', 'input-exclude-sub'].forEach(function(id) { if ($(id)) $(id).checked = false; });
+	if ($('input-sockopt-mark')) $('input-sockopt-mark').value = '0';
+	toggleSockoptBox(false);
+	['input-pin-sha256', 'input-verify-name', 'input-ech-config'].forEach(function(id) { if ($(id)) $(id).value = ''; });
+	var maxSort = 0;
+	(window.allInbounds || []).forEach(function(i) { if ((i.sort_order || 0) > maxSort) maxSort = i.sort_order || 0; });
+	if ($('input-sort-order')) $('input-sort-order').value = maxSort + 1;
+	if ($('input-user-ipv6-toggle')) $('input-user-ipv6-toggle').checked = true;
+	if ($('input-ips')) $('input-ips').value = '';
+	if ($('input-auto-rotate-ip-toggle')) $('input-auto-rotate-ip-toggle').checked = false;
+	if (typeof window.toggleAutoRotateIpInputs === 'function') window.toggleAutoRotateIpInputs(false);
+}
+function alisFillInboundExtra(ib) {
+	var host = window.location.hostname;
+	var $ = function(id) { return document.getElementById(id); };
+	var ct = String(ib.connection_type || 'vless');
+	var hasT = ct.indexOf('trojan') !== -1, hasV = ct.indexOf('vless') !== -1;
+	if ($('input-protocol')) $('input-protocol').value = (hasT && hasV) ? 'both' : (hasT ? 'trojan' : 'vless');
+	syncProtocolBoxes();
+	if ($('input-address')) $('input-address').value = ib.address || host;
+	if ($('input-ws-host')) $('input-ws-host').value = ib.ws_host || host;
+	if ($('input-ws-path')) $('input-ws-path').value = ib.ws_path || '';
+	if ($('input-sni')) $('input-sni').value = ib.sni || host;
+	var al = String(ib.alpn || '').split(',');
+	if ($('input-alpn-h3')) $('input-alpn-h3').checked = al.indexOf('h3') !== -1;
+	if ($('input-alpn-h2')) $('input-alpn-h2').checked = al.indexOf('h2') !== -1;
+	if ($('input-alpn-http11')) $('input-alpn-http11').checked = al.indexOf('http/1.1') !== -1;
+	var so = null;
+	try { so = ib.sockopt ? JSON.parse(ib.sockopt) : null; } catch (e) {}
+	if ($('input-sockopt-toggle')) $('input-sockopt-toggle').checked = !!so;
+	if ($('input-sockopt-tfo')) $('input-sockopt-tfo').checked = !!(so && so.tfo);
+	if ($('input-sockopt-mptcp')) $('input-sockopt-mptcp').checked = !!(so && so.mptcp);
+	if ($('input-sockopt-mark')) $('input-sockopt-mark').value = so && so.mark ? so.mark : 0;
+	toggleSockoptBox(!!so);
+	if ($('input-pin-sha256')) $('input-pin-sha256').value = ib.pin_sha256 || '';
+	if ($('input-verify-name')) $('input-verify-name').value = ib.verify_name || '';
+	if ($('input-ech-config')) $('input-ech-config').value = ib.ech_config || '';
+	if ($('input-sort-order')) $('input-sort-order').value = ib.sort_order || 0;
+	if ($('input-exclude-sub')) $('input-exclude-sub').checked = ib.exclude_sub === 1;
+}
+// دکمه‌ی «آیپی سایت»: دامنه‌ی همون سایتی که الان باهاش پنل باز شده می‌ره توی باکس آیپی تمیز
+function alisSiteIp() {
+	var el = document.getElementById('input-ips');
+	if (el) el.value = window.location.hostname;
+}
+function alisApplyResetMode(mode) {
+	var map = { never: 0, daily: 1, weekly: 7, monthly: 30 };
+	var tog = document.getElementById('um-auto-reset-toggle');
+	var vol = document.getElementById('um-auto-reset-vol');
+	if (mode === 'custom') {
+		if (tog) tog.checked = true;
+		window.toggleAutoResetInputs(true);
+		return;
+	}
+	if (tog) tog.checked = map[mode] > 0;
+	if (vol) vol.value = map[mode] > 0 ? map[mode] : '';
+	window.toggleAutoResetInputs(map[mode] > 0);
+}
+function alisFillUserForm(u) {
+	var $ = function(id) { return document.getElementById(id); };
+	var set = function(id, v) { var el = $(id); if (el) el.value = (v === null || v === undefined) ? '' : v; };
+	set('um-username', ''); set('um-note', u ? u.note : ''); set('um-group', u ? u.group_name : ''); set('um-host-override', u ? u.host_override : '');
+	set('um-limit', u ? u.limit_gb : ''); set('um-expiry', u ? u.expiry_days : ''); set('um-req-limit', u ? u.limit_req : '');
+	set('um-ip-limit', u ? ((u.ip_limit !== undefined && u.ip_limit !== null) ? u.ip_limit : u.max_connections) : '');
+	set('um-hwid', u && u.hwid_limit ? u.hwid_limit : '');
+	$('um-start-first').checked = !!(u && u.start_on_first_connect === 1);
+	$('um-auto-renew').checked = !!(u && u.auto_renew === 1);
+	var volDays = u ? (u.auto_reset_vol_days || 0) : 0, reqDays = u ? (u.auto_reset_req_days || 0) : 0;
+	var hasAuto = volDays > 0 || reqDays > 0;
+	$('um-auto-reset-toggle').checked = hasAuto;
+	set('um-auto-reset-vol', volDays > 0 ? volDays : ''); set('um-auto-reset-req', reqDays > 0 ? reqDays : '');
+	window.toggleAutoResetInputs(hasAuto);
+	var rm = 'never';
+	if (hasAuto) rm = (reqDays > 0 || [1, 7, 30].indexOf(volDays) === -1) ? 'custom' : (volDays === 1 ? 'daily' : (volDays === 7 ? 'weekly' : 'monthly'));
+	set('um-reset-mode', rm);
+	var all = !u || u.inbound_mode === 'all';
+	$('um-inb-all').checked = all;
+	alisRenderInboundChecklist(u && !all ? (u.inbound_list || []) : []);
+	toggleUserInboundMode(all);
+	set('um-max-inb', u ? (u.max_inbounds || 0) : 0);
+	$('um-active').checked = !u || u.is_active !== 0;
+}
+function cloneUser(encodedUsername) {
+	var username = decodeURIComponent(encodedUsername);
+	var u = (window.allUsers || []).find(function(x) { return x.username === username; });
+	if (u) openUserCreate(u);
+}
+function cloneCurrentUser() {
+	var u = (window.allUsers || []).find(function(x) { return x.username === alisEditingUser; });
+	if (!u) return;
+	closeUserModal();
+	setTimeout(function() { openUserCreate(u); }, 200);
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/* ---------- کارت اینباند ---------- */
+
+
+
+/* ---------- لیست کاربران ---------- */
+
+
+
+
+/* ---------- عملیات اینباند ---------- */
+
+
+
+
+
+/* ---------- مودال کاربر ---------- */
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/* ---------- بکاپ ---------- */
+
+
+
 
 		
 		const themeToggleBtn = document.getElementById('theme-toggle');
@@ -7444,62 +7082,23 @@ async function importUsersBackup(event) {
 				}
 			});
 		}
-		async function handleCoreAction(actionType, token = null) {
-			window.pendingCoreAction = actionType;
-			const isUpdate = actionType === 'update';
-			if (!isUpdate && !await customConfirm('آیا از ری استارت پـنـل مطمئن هستید؟ کاربران شما لحظه ای قطع خواهند شد.')) return;
-			if (isUpdate && !token) toggleUpdateModal(false);
-			const btn = isUpdate ? document.getElementById('update-toggle') : document.querySelector('button[title="ری استارت پـنـل"]');
-			if (btn) {
-				btn.disabled = true;
-				if (!isUpdate) btn.classList.add('animate-pulse');
-			}
-			if (isUpdate && !token) alert('در حال دریافت و اعمال آپدیت... لطفاً چند ثانیه صبر کنید.');
+		async function handleCoreAction(actionType) {
+			if (!await customConfirm('آیا از ری استارت پـنـل مطمئن هستید؟ کاربران شما لحظه ای قطع خواهند شد.')) return;
+			const btn = document.querySelector('button[title="ری استارت پـنـل"]');
+			if (btn) { btn.disabled = true; btn.classList.add('animate-pulse'); }
 			try {
-				const reqBody = token ? JSON.stringify({ cf_token: token }) : "{}";
-				const res = await fetch(isUpdate ? '/api/update-panel' : '/api/restart-core', {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: isUpdate ? reqBody : undefined
-				});
+				const res = await fetch('/api/restart-core', { method: 'POST', headers: { 'Content-Type': 'application/json' } });
 				const data = await res.json();
-				if (res.status === 400 && data.error === "TOKEN_REQUIRED") {
-					toggleTokenModal(true);
-					if (btn) {
-						btn.disabled = false;
-						if (!isUpdate) btn.classList.remove('animate-pulse');
-					}
-					return;
-				}
 				if (res.ok && data.success) {
-					if (isUpdate) {
-						const successModal = document.getElementById('update-success-modal');
-						const successCard = successModal.querySelector('div');
-						successModal.classList.remove('opacity-0', 'pointer-events-none');
-						successModal.classList.add('opacity-100', 'pointer-events-auto');
-						successCard.classList.remove('opacity-0', 'scale-95');
-						successCard.classList.add('opacity-100', 'scale-100');
-						setTimeout(() => {
-							sessionStorage.setItem('zeus_last_update', Date.now());
-							window.location.href = window.location.pathname + '?t=' + Date.now();
-						}, 10000);
-					} else {
-						alert('پـنـل ری استارت شد صفحه رفرش می شود.');
-						window.location.href = window.location.pathname + '?t=' + Date.now();
-					}
+					alert('پـنـل ری استارت شد صفحه رفرش می شود.');
+					window.location.href = window.location.pathname + '?t=' + Date.now();
 				} else {
-					alert(isUpdate ? 'خطا در بروزرسانی. لطفاً با استفاده از " ربات" اقدام کنید.' : 'خطا در ری‌استارت پـنـل: ' + (data.error || 'ناشناخته'));
-					if (btn) {
-						btn.disabled = false;
-						if (!isUpdate) btn.classList.remove('animate-pulse');
-					}
+					alert('خطا در ری‌استارت پـنـل: ' + (data.error || 'ناشناخته'));
+					if (btn) { btn.disabled = false; btn.classList.remove('animate-pulse'); }
 				}
 			} catch (err) {
-				alert(isUpdate ? 'خطا در ارتباط با سرور. لطفاً از گزینه آپدیت دستی استفاده کنید.' : 'خطا در ارتباط با سرور.');
-				if (btn) {
-					btn.disabled = false;
-					if (!isUpdate) btn.classList.remove('animate-pulse');
-				}
+				alert('خطا در ارتباط با سرور.');
+				if (btn) { btn.disabled = false; btn.classList.remove('animate-pulse'); }
 			}
 		}
 		async function restartCore() {
@@ -7632,7 +7231,6 @@ window.renderProxyFieldsUI = function() {
 		const pingClass = pingObj ? pingObj.className : "text-[10px] font-bold text-center empty:hidden min-h-[0px] transition-colors";
 		const pingText = pingObj ? pingObj.text : "";
 		let inputRow = '<div class="flex items-center gap-1 w-full">' +
-			'<button type="button" onclick="swapProxyFieldUI(' + idx + ')" class="w-7 h-7 flex-shrink-0 bg-transparent border-2 border-green-500 text-green-600 dark:text-green-500 hover:bg-green-50 dark:hover:bg-green-900/20 rounded flex items-center justify-center font-bold text-xs shadow-sm transition-all" title="جا به جایی پروکسی"><svg id="swap-icon-' + idx + '" class="w-3.5 h-3.5 transition-transform duration-300" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"></path></svg></button>' +
 			'<input type="text" value="' + (val || "") + '" onfocus="setActiveProxyField(' + idx + ')" onclick="setActiveProxyField(' + idx + ')" oninput="updateProxyFieldData(' + idx + ', this.value)" placeholder="socks5:// یا http:// (کشور ' + (idx + 1) + ')" dir="ltr" class="flex-1 px-2 py-1.5 bg-gray-50 dark:bg-slate-900 border ' + borderClass + ' rounded text-xs font-mono focus:outline-none text-gray-800 dark:text-zinc-100 transition">';
 		if (idx > 0) {
 			inputRow += '<button type="button" onclick="removeProxyFieldUI(' + idx + ')" class="w-7 h-7 flex-shrink-0 bg-transparent border-2 border-red-500 text-red-600 dark:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 rounded flex items-center justify-center font-bold text-xs shadow-sm" title="حذف"><svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path></svg></button>';
@@ -7693,87 +7291,7 @@ window.removeProxyFieldUI = function(idx) {
 		window.renderProxyFieldsUI();
 	}
 };
-window.swapProxyFieldUI = async function(idx) {
-	const currentProxy = (window.proxyFieldsData[idx] || "").trim();
-	if (!currentProxy) {
-		alert("⚠️ ابتدا یک پروکسی در این فیلد وارد کنید!");
-		return;
-	}
-	const icon = document.getElementById('swap-icon-' + idx);
-	if (icon) icon.classList.add('animate-spin');
-	
-	let countryCode = "UN";
-	try {
-		const controller = new AbortController();
-		const timeoutId = setTimeout(() => controller.abort(), 2000);
-		const res = await fetch('/api/test-proxy', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ proxy: currentProxy }),
-			signal: controller.signal
-		});
-		clearTimeout(timeoutId);
-		const data = await res.json();
-		if (res.ok && data.success && data.country && data.country !== "UN") {
-			countryCode = data.country.toUpperCase();
-		}
-	} catch(e) {}
-	let candidateProxies = [];
-	let isRandomFallback = false;
-	if (countryCode !== "UN") {
-		try {
-			const resVip = await fetchWithFallbackUIVIP('proxy_vip/' + countryCode + '.txt?t=' + Date.now());
-			if (resVip.ok) {
-				const text = await resVip.text();
-				const lines = text.split('\\n').map(l => l.trim()).filter(l => l.length > 5);
-				candidateProxies = candidateProxies.concat(lines);
-			}
-		} catch(e) {}
-	}
-	if (candidateProxies.length <= 1 || countryCode === "UN") {
-		isRandomFallback = true;
-		let fallbackCountries = ["DE", "US", "GB", "NL", "FR", "TR"];
-		try {
-			const resVipList = await fetchWithFallbackUIVIP('vip-list?t=' + Date.now());
-			if (resVipList.ok) {
-				const files = await resVipList.json();
-				const parsed = files.filter(f => f && f.name && f.name.endsWith('.txt')).map(f => f.name.replace('.txt', '').toUpperCase());
-				if (parsed.length > 0) fallbackCountries = parsed;
-			}
-		} catch(e) {}
-		const randomCountry = fallbackCountries[Math.floor(Math.random() * fallbackCountries.length)];
-		try {
-			const resVip = await fetchWithFallbackUIVIP('proxy_vip/' + randomCountry + '.txt?t=' + Date.now());
-			if (resVip.ok) {
-				const text = await resVip.text();
-				const lines = text.split('\\n').map(l => l.trim()).filter(l => l.length > 5);
-				candidateProxies = candidateProxies.concat(lines);
-			}
-		} catch(e) {}
-	}
-	candidateProxies = [...new Set(candidateProxies)];
-	const alternatives = candidateProxies.filter(p => p !== currentProxy);
-	if (alternatives.length > 0) {
-		const newProxy = alternatives[Math.floor(Math.random() * alternatives.length)];
-		window.proxyFieldsData[idx] = newProxy;
-		if (countryCode !== "UN" && !isRandomFallback) {
-			showToast('✅ پروکسی اختصاصی (VIP) از کشور ' + countryCode + ' جایگزین شد.');
-		} else {
-			showToast('✅ یک پروکسی اختصاصی (VIP) سالم به صورت رندوم جایگزین شد.');
-		}
-		if (countryCode && countryCode !== "UN") {
-			window.userProxyIata = countryCode;
-			const iataInput = document.getElementById('input-user-proxy-iata');
-			if (iataInput) iataInput.value = countryCode;
-			if (typeof window.updateUserIataPreview === 'function') window.updateUserIataPreview();
-		}
-	} else {
-		window.proxyFieldsData[idx] = currentProxy;
-		showToast('⚠️ هیچ پروکسی اختصاصی جایگزینی در مخزن VIP یافت نشد!');
-	}
-	if (typeof window.renderProxyFieldsUI === 'function') window.renderProxyFieldsUI();
-	testUserSocksProxy();
-};
+
 function setModalState(modalId, show) {
 			const modal = document.getElementById(modalId);
 			if (!modal) return;
@@ -7790,19 +7308,7 @@ function setModalState(modalId, show) {
 				card.classList.add('opacity-0', 'scale-95');
 			}
 		}
-function toggleInfoModal(show) {
-	const modal = document.getElementById('info-modal');
-	if (!modal) return;
-	const innerBox = modal.querySelector('div');
-	
-	if (show) {
-		modal.classList.remove('opacity-0', 'pointer-events-none');
-		if (innerBox) innerBox.classList.remove('opacity-0', 'scale-95');
-	} else {
-		modal.classList.add('opacity-0', 'pointer-events-none');
-		if (innerBox) innerBox.classList.add('opacity-0', 'scale-95');
-	}
-}
+
 
 window.deferredPwaPrompt = null;
 window.addEventListener('beforeinstallprompt', (e) => {
@@ -7811,7 +7317,7 @@ window.addEventListener('beforeinstallprompt', (e) => {
 });
 window.addEventListener('appinstalled', () => {
 	window.deferredPwaPrompt = null;
-	showToast('✅ اپلیکیشن آلیس با موفقیت روی دستگاه شما نصب شد!');
+	showToast('✅ اپلیکیشن علیرضا با موفقیت روی دستگاه شما نصب شد!');
 });
 function isIosDevice() {
 	return /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
@@ -7921,29 +7427,7 @@ if ('serviceWorker' in navigator) {
 	} catch(e) {}
 }
 
-function downloadAlisSource() {
-	const targetUrl = "https://raw.githubusercontent.com/Alireza58310/old-new/refs/heads/main/bezan/zeus/thisone.js";
-	
-	fetch(targetUrl)
-		.then(response => {
-			if (!response.ok) throw new Error('Network response was not ok');
-			return response.text();
-		})
-		.then(text => {
-			const blob = new Blob([text], { type: 'application/javascript' });
-			const downloadUrl = URL.createObjectURL(blob);
-			const hiddenLink = document.createElement('a');
-			hiddenLink.href = downloadUrl;
-			hiddenLink.download = 'Alis-Source.js';
-			document.body.appendChild(hiddenLink);
-			hiddenLink.click();
-			document.body.removeChild(hiddenLink);
-			setTimeout(() => URL.revokeObjectURL(downloadUrl), 100);
-		})
-		.catch(error => {
-			alert('❌ خطا در دانلود سورس‌کد!');
-		});
-}
+
 		function closeUsageWarning() { setModalState('usage-warning-modal', false); }
 		function openUsageWarning() { setModalState('usage-warning-modal', true); }
 		
@@ -7951,28 +7435,7 @@ function downloadAlisSource() {
 		
 		
 		
-	async function checkGlobalMessage() {
-		return; // غیرفعال شد: پیام همگانی (درخواست ستاره در گیت‌هاب) دیگر نمایش داده نمی‌شود
-		try {
-			const res = await fetchWithFallbackUI('message.txt?t=' + Date.now());
-			if (!res || !res.ok) return;
-			const text = await res.text();
-			const lines = text.split('\\n');
-			if (lines.length < 2) return;
-			const firstLine = lines[0].trim();
-			if (!firstLine.startsWith('VERSION=')) return;
-			const version = firstLine.split('=')[1].trim();
-			const content = lines.slice(1).join('\\n').trim();
-			if (window.alis_global_msg_version !== version) {
-				document.getElementById('global-message-content').innerHTML = content;
-				setModalState('global-message-modal', true);
-				document.getElementById('global-message-close-btn').onclick = function() {
-					setModalState('global-message-modal', false);
-					window.alis_global_msg_version = version;
-				};
-			}
-		} catch (err) {}
-	}
+	
 		
 		
 		
@@ -8353,7 +7816,7 @@ window.testDirectPing = async function() {
 
 	if (btn) {
 		btn.disabled = false;
-		btn.innerHTML = '<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg><span>تست اتصال مستقیم</span>';
+		btn.innerHTML = '<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3l1.9 5.6 5.6 1.9-5.6 1.9L12 18l-1.9-5.6-5.6-1.9 5.6-1.9z"></path></svg><span>تست اتصال مستقیم</span>';
 	}
 };
 async function testUserSocksProxy() {
@@ -8467,21 +7930,8 @@ async function testUserSocksProxy() {
 		}
 const CURRENT_VERSION = '3.1.1';
 const UPDATE_FIX = "constsCURRENT_VERSION='d.d.d'";
-		window.autoUpdateStatusCache = false;
-		async function checkAutoUpdateSetup() {
-			try {
-				const res = await fetch('/api/auto-update-setup', {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ action: 'check' })
-				});
-				const data = await res.json();
-				window.autoUpdateStatusCache = data.auto_update;
-				const toggle = document.getElementById('auto-update-toggle');
-				if (toggle) toggle.checked = data.auto_update;
-				return data;
-			} catch(e) { return null; }
-		}
+		
+		
 		async function toggleGfx(isChecked) {
 			document.documentElement.classList.toggle('gfx-off', !isChecked);
 			localStorage.setItem('gfx-enabled', isChecked ? 'true' : 'false');
@@ -8495,126 +7945,11 @@ const UPDATE_FIX = "constsCURRENT_VERSION='d.d.d'";
 			showToast('⚙️ تنظیمات گرافیکی تغییر کرد. در حال بارگذاری مجدد...');
 			setTimeout(() => window.location.reload(), 1200);
 		}
-		async function handleAutoUpdateToggle(el) {
-			const isChecked = el.checked;
-			el.disabled = true;
-			try {
-				if (isChecked) {
-					const status = await checkAutoUpdateSetup();
-					if (status && !status.has_token) {
-						el.checked = false;
-						window.pendingCoreAction = 'enable_auto_update';
-						toggleTokenModal(true);
-					} else {
-						const res = await fetch('/api/auto-update-setup', {
-							method: 'POST',
-							headers: { 'Content-Type': 'application/json' },
-							body: JSON.stringify({ action: 'enable' })
-						});
-						const data = await res.json();
-						if (res.ok && data.success) {
-							showToast('✅ آپدیت خودکار فعال شد.');
-							window.autoUpdateStatusCache = true;
-							el.checked = true;
-						} else {
-							el.checked = false;
-							alert('❌ ' + (data.error || 'خطا در فعال‌سازی'));
-						}
-					}
-				} else {
-					const res = await fetch('/api/auto-update-setup', {
-						method: 'POST',
-						headers: { 'Content-Type': 'application/json' },
-						body: JSON.stringify({ action: 'disable' })
-					});
-					if (res.ok) {
-						showToast('✅ آپدیت خودکار غیرفعال شد.');
-						window.autoUpdateStatusCache = false;
-					} else {
-						el.checked = true;
-					}
-				}
-			} finally {
-				el.disabled = false;
-			}
-		}
-		async function checkForUpdates(isManual = false) {
-			try {
-				if (isManual) {
-					document.getElementById('update-toggle').classList.add('animate-pulse');
-				}
-				const res = await fetchWithFallbackUI('thisone.js?t=' + Date.now());
-				if (!res.ok) throw new Error('Network response was not ok');
-				const text = await res.text();
-				const match = text.match(/CURRENT_VERSION.*?['"]([0-9]+.[0-9]+.[0-9]+)['"]/i);
-				const latestVersion = match ? match[1] : null;
-				if (isManual) {
-					document.getElementById('update-toggle').classList.remove('animate-pulse');
-				}
-				if (latestVersion && latestVersion !== CURRENT_VERSION) {
-					document.getElementById('update-toggle').className = "p-2 rounded-md bg-red-100 dark:bg-red-900/60 border border-red-500 hover:bg-red-200 dark:hover:bg-red-900/80 transition text-red-700 dark:text-red-400 shadow-[0_0_15px_rgba(239,68,68,0.6)] animate-pulse relative";
-					const badge = document.getElementById('update-badge');
-					if (badge) badge.remove();
-					if (window.autoUpdateStatusCache && !isManual) {
-						const lastUp = parseInt(sessionStorage.getItem('zeus_last_update') || '0', 10);
-						if (Date.now() - lastUp < 180000) return;
-						showToast('نسخه جدید یافت شد. در حال آپدیت خودکار...');
-						await applyUpdate();
-						return;
-					}
-					if (isManual) {
-						toggleUpdateModal(true, latestVersion);
-					}
-				} else {
-					if (isManual) {
-						alert('شما در حال استفاده از آخرین نسخه (v' + CURRENT_VERSION + ') هستید.');
-					}
-				}
-			} catch (err) {
-				if (isManual) {
-					document.getElementById('update-toggle').classList.remove('animate-pulse');
-					alert('خطا در بررسی آپدیت از گیت هاب.');
-				}
-			}
-		}
-		function toggleTokenModal(show) {
-			setModalState('token-modal', show);
-			if (!show) document.getElementById('update-token-input').value = '';
-		}
-		async function submitTokenForUpdate() {
-			const token = document.getElementById('update-token-input').value.trim();
-			if (!token) {
-				alert('لطفاً توکن را وارد کنید.');
-				return;
-			}
-			toggleTokenModal(false);
-			if (window.pendingCoreAction === 'enable_auto_update') {
-				try {
-					const res = await fetch('/api/auto-update-setup', {
-						method: 'POST',
-						headers: { 'Content-Type': 'application/json' },
-						body: JSON.stringify({ action: 'enable', token: token })
-					});
-					const data = await res.json();
-					if (res.ok && data.success) {
-						showToast('✅ آپدیت خودکار با موفقیت فعال شد.');
-						window.autoUpdateStatusCache = true;
-						const toggle = document.getElementById('auto-update-toggle');
-						if (toggle) toggle.checked = true;
-					} else {
-						alert('❌ خطا در بررسی توکن: ' + (data.error || 'ناشناخته'));
-					}
-				} catch(e) {
-					alert('❌ خطا در ارتباط با سرور');
-				}
-				window.pendingCoreAction = null;
-				return;
-			}
-			handleCoreAction(window.pendingCoreAction || 'update', token);
-		}
-		async function applyUpdate(token = null) {
-			await handleCoreAction('update', token);
-		}
+		
+		
+		
+		
+		
 let cachedIpsData = {};
 async function fetchIpsList() {
 	try {
@@ -8698,30 +8033,11 @@ function toggleIpSelectorModal(show) {
 		if (typeof window.toggleAutoRotateIpInputs === 'function') window.toggleAutoRotateIpInputs(false);
 	}
 }
-function toggleIpScannerModal(show) {
-	setModalState('ip-scanner-modal', show);
-}
 
-function openIpScannerModal() {
-	toggleIpScannerModal(true);
-}
 
-function copyScannerCode(text, btn) {
-	navigator.clipboard.writeText(text).then(() => {
-		const originalHtml = btn.innerHTML;
-		const originalClasses = btn.className;
-		
-		btn.innerHTML = '<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M5 13l4 4L19 7"></path></svg><span>کپی شد!</span>';
-		btn.className = 'w-full flex items-center justify-center gap-1.5 py-2 bg-green-50 dark:bg-green-900/30 border border-green-500 text-green-600 dark:text-green-400 rounded text-xs font-bold transition shadow-sm';
-		
-		setTimeout(() => { 
-			btn.innerHTML = originalHtml;
-			btn.className = originalClasses;
-		}, 2000);
-	}).catch(() => {
-		alert('خطا در کپی متن!');
-	});
-}
+
+
+
 async function openIpSelectorModal() {
 	toggleIpSelectorModal(true);
 	document.getElementById('ip-loading-state').classList.remove('hidden');
@@ -8790,11 +8106,11 @@ document.addEventListener('DOMContentLoaded', () => {
 			};
 			window.changeRefreshRate = function(val) {
 				const ms = parseInt(val, 10);
-				localStorage.setItem('zeus_refresh_rate', ms);
+				localStorage.setItem('alis_refresh_rate', ms);
 				window.startRefreshInterval(ms);
 				showToast('نرخ رفرش پـنـل تغییر کرد');
 			};
-			const savedRate = localStorage.getItem('zeus_refresh_rate');
+			const savedRate = localStorage.getItem('alis_refresh_rate');
 			const initialRate = savedRate ? parseInt(savedRate, 10) : 10000;
 			const selectEl = document.getElementById('refresh-rate-select');
 			if (selectEl) {
@@ -8803,15 +8119,9 @@ document.addEventListener('DOMContentLoaded', () => {
 			window.startRefreshInterval(initialRate);
 			const gfxToggleEl = document.getElementById('gfx-toggle');
 			if (gfxToggleEl) gfxToggleEl.checked = localStorage.getItem('gfx-enabled') !== 'false';
-			checkAutoUpdateSetup().then(() => {
-				setTimeout(() => checkForUpdates(false), 1000);
-			});
 			setInterval(() => {
-				if (!document.hidden) checkForUpdates(false);
 			}, 300000);
-			setTimeout(() => checkGlobalMessage(), 3000);
 			setInterval(() => {
-				if (!document.hidden) checkGlobalMessage();
 			}, 60000);
 			window.addEventListener('mousedown', (e) => {
 				window._modalMouseDownTarget = e.target;
@@ -8821,376 +8131,26 @@ document.addEventListener('DOMContentLoaded', () => {
 				if (e.target.id === 'user-modal') toggleModal(false);
 				if (e.target.id === 'user-edit-modal') closeUserModal();
 				if (e.target.id === 'ip-selector-modal') toggleIpSelectorModal(false);
-				if (e.target.id === 'ip-scanner-modal') toggleIpScannerModal(false);
 				if (e.target.id === 'settings-modal') toggleSettingsModal(false);
-				if (e.target.id === 'update-modal') toggleUpdateModal(false);
-				if (e.target.id === 'token-modal') toggleTokenModal(false);
 				if (e.target.id === 'qr-modal') toggleQrModal(false);
 				if (e.target.id === 'usage-warning-modal') closeUsageWarning();
-				if (e.target.id === 'global-message-modal') {
-					const closeBtn = document.getElementById('global-message-close-btn');
-					if (closeBtn) closeBtn.click();
-				}
 				if (e.target.id === 'custom-confirm-modal') {
 					const cancelBtn = document.getElementById('custom-confirm-cancel');
 					if (cancelBtn) cancelBtn.click();
 				}
 			});
 		});
-function toggleProxySelectorModal(show) { setModalState('proxy-selector-modal', show); }
-		async function loadVipCountries() {
-			const select = document.getElementById('vip-country-select');
-			const btn = document.getElementById('vip-fetch-btn');
-			select.innerHTML = '<option value="">در حال بررسی مخزن...</option>';
-			try {
-				const res = await fetchWithFallbackUIVIP('vip-list');
-				if (!res.ok) throw new Error('API Error');
-				const data = await res.json();
-				const validCountries = data
-					.filter(function(file) { return file.name.endsWith('.txt'); })
-					.map(function(file) { return file.name.replace('.txt', '').toUpperCase(); });
-				if (validCountries.length === 0) throw new Error('Empty');
-				validCountries.sort(function(a, b) {
-					const nameA = typeof getCountryDisplayNameEn === 'function' ? getCountryDisplayNameEn(a) : a;
-					const nameB = typeof getCountryDisplayNameEn === 'function' ? getCountryDisplayNameEn(b) : b;
-					return nameA.localeCompare(nameB);
-				});
-				select.innerHTML = '<option value="">یک کشور VIP انتخاب کنید...</option>';
-				validCountries.forEach(function(country) {
-					const option = document.createElement('option');
-					option.value = country;
-					/* <option> قادر به رندر HTML نیست، از نسخه متنی emoji استفاده می‌کنیم */
-					const flag = typeof getFlagEmojiText === 'function' ? getFlagEmojiText(country) : '🌐';
-					const nameFa = typeof getCountryDisplayName === 'function' ? getCountryDisplayName(country) : '';
-					option.textContent = flag + ' ' + country + (nameFa ? ' - ' + nameFa : '');
-					select.appendChild(option);
-				});
-				btn.disabled = false;
-			} catch (err) {
-				select.innerHTML = '<option value="">پـروکـسـی اختصاصی موجود نیست</option>';
-				btn.disabled = true;
-			}
-		}
-		async function loadVipProxy() {
-			const select = document.getElementById('vip-country-select');
-			const country = select.value;
-			const btn = document.getElementById('vip-fetch-btn');
-			if (!country) return;
-			btn.disabled = true;
-			btn.innerText = '...';
-			try {
-				const res = await fetchWithFallbackUIVIP('proxy_vip/' + country + '.txt?t=' + Date.now());
-				if (!res.ok) throw new Error('فایل یافت نشد');
-				const text = await res.text();
-				const lines = text.split('\\n').map(function(l) { return l.trim(); }).filter(function(l) { return l.length > 5; });
-				if (lines.length > 0) {
-					const randomProxy = lines[Math.floor(Math.random() * lines.length)];
-					window.proxyFieldsData[window.activeProxyIndex || 0] = randomProxy;
-					if (typeof window.renderProxyFieldsUI === 'function') window.renderProxyFieldsUI();
-					const userProxyResult = document.getElementById('test-user-proxy-result');
-					if (userProxyResult) {
-						userProxyResult.innerText = '';
-					}
-					toggleProxySelectorModal(false);
-					showToast('✅ پـروکـسـی اختصاصی با موفقیت اعمال شد.');
-					testUserSocksProxy();
-				} else {
-					alert('فایل پـروکـسـی این کشور خالی است.');
-				}
-			} catch (e) {
-				alert('خطا در دریافت پـروکـسـی اختصاصی.');
-			} finally {
-				btn.disabled = false;
-				btn.innerText = 'دریافت';
-			}
-		}
-		async function openProxySelectorModal() {
-			toggleProxySelectorModal(true);
-			const select = document.getElementById('proxy-country-select');
-			const fetchBtn = document.getElementById('proxy-fetch-btn');
-			const countriesList = [
-		  "AA", "AD", "AE", "AF", "AG", "AI", "AL", "AM", "AO", "AQ", "AR",
-		  "AS", "AT", "AU", "AW", "AX", "AZ", "BA", "BB", "BD", "BE",
-		  "BF", "BG", "BH", "BI", "BJ", "BL", "BM", "BN", "BO", "BQ",
-		  "BR", "BS", "BT", "BV", "BW", "BY", "BZ", "CA", "CC", "CD",
-		  "CF", "CG", "CH", "CI", "CK", "CL", "CM", "CN", "CO", "CR",
-		  "CU", "CV", "CW", "CX", "CY", "CZ", "DE", "DJ", "DK", "DM",
-		  "DO", "DZ", "EC", "EE", "EG", "EH", "ER", "ES", "ET", "FI",
-		  "FJ", "FK", "FM", "FO", "FR", "GA", "GB", "GD", "GE", "GF",
-		  "GG", "GH", "GI", "GL", "GM", "GN", "GP", "GQ", "GR", "GS",
-		  "GT", "GU", "GW", "GY", "HK", "HM", "HN", "HR", "HT", "HU",
-		  "ID", "IE", "IL", "IM", "IN", "IO", "IQ", "IR", "IS", "IT",
-		  "JE", "JM", "JO", "JP", "KE", "KG", "KH", "KI", "KM", "KN",
-		  "KP", "KR", "KW", "KY", "KZ", "LA", "LB", "LC", "LI", "LK",
-		  "LR", "LS", "LT", "LU", "LV", "LY", "MA", "MC", "MD", "ME",
-		  "MF", "MG", "MH", "MK", "ML", "MM", "MN", "MO", "MP", "MQ",
-		  "MR", "MS", "MT", "MU", "MV", "MW", "MX", "MY", "MZ", "NA",
-		  "NC", "NE", "NF", "NG", "NI", "NL", "NO", "NP", "NR", "NU",
-		  "NZ", "OM", "PA", "PE", "PF", "PG", "PH", "PK", "PL", "PM",
-		  "PN", "PR", "PS", "PT", "PW", "PY", "QA", "RE", "RO", "RS",
-		  "RU", "RW", "SA", "SB", "SC", "SD", "SE", "SG", "SH", "SI",
-		  "SJ", "SK", "SL", "SM", "SN", "SO", "SR", "SS", "ST", "SV",
-		  "SX", "SY", "SZ", "TC", "TD", "TF", "TG", "TH", "TJ", "TK",
-		  "TL", "TM", "TN", "TO", "TR", "TT", "TV", "TW", "TZ", "UA",
-		  "UG", "UM", "US", "UY", "UZ", "VA", "VC", "VE", "VG", "VI",
-		  "VN", "VU", "WF", "WS", "YE", "YT", "ZA", "ZM", "ZW"
-			];
-			select.innerHTML = '';
-			countriesList.forEach(function(country) {
-				const option = document.createElement('option');
-				option.value = country;
-				/* <option> قادر به رندر HTML نیست، از نسخه متنی emoji استفاده می‌کنیم */
-				const flag = typeof getFlagEmojiText === 'function' ? getFlagEmojiText(country) : '🌐';
-				option.textContent = flag + ' ' + country;
-				select.appendChild(option);
-			});
-			fetchBtn.disabled = false;
-			loadVipCountries();
-		}
-async function fetchAndLoadProxy() {
-	const select = document.getElementById("proxy-country-select");
-	const country = select.value;
-	if (!country) return;
-	const loadingState = document.getElementById("proxy-loading-state");
-	const formState = document.getElementById("proxy-selection-form");
-	const fetchBtn = document.getElementById("proxy-fetch-btn");
-	loadingState.classList.remove("hidden");
-	loadingState.innerText = "در حال دریافت لیست پـروکـسـی‌ها...";
-	formState.classList.add("hidden");
-	fetchBtn.disabled = true;
-	try {
-		const sources = [
-			{ url: "proxy/" + country.toUpperCase() + ".txt", prefix: "" }
-		];
-		const responses = await Promise.allSettled(sources.map(src => 
-			fetchWithFallbackUI(src.url).then(async res => {
-				if (!res.ok) throw new Error();
-				const text = await res.text();
-				return { text: text, prefix: src.prefix };
-			})
-		));
-		let combinedProxies = [];
-		for (const res of responses) {
-			if (res.status === "fulfilled" && res.value && res.value.text) {
-				const rawLines = res.value.text.split("\\n");
-				for (let line of rawLines) {
-					line = line.trim();
-					if (line.length > 5) {
-						combinedProxies.push(line);
-					}
-				}
-			}
-		}
-		let lines = [...new Set(combinedProxies.map(l => {
-			if (l.match(/^(socks4|socks5|socks|http|https|tg):\\/\\//i) || l.includes("t.me/socks")) {
-				return l;
-			}
-			return "socks5://" + l;
-		}))];
-		if (lines.length > 0) {
-			for (let i = lines.length - 1; i > 0; i--) {
-				const j = Math.floor(Math.random() * (i + 1));
-				[lines[i], lines[j]] = [lines[j], lines[i]];
-			}
-			let bestProxy = null;
-			let fallbackProxy = null;
-			const BATCH_SIZE = 5;
-			for (let i = 0; i < lines.length; i += BATCH_SIZE) {
-				const batch = lines.slice(i, i + BATCH_SIZE);
-				loadingState.innerText = "تعداد " + lines.length + " پـروکـسـی پیدا شد درحال اسکن\\nاسکن گروه " + (Math.floor(i / BATCH_SIZE) + 1) + " (۵ تست برای هر کدام)...";
-				const testResults = await Promise.allSettled(batch.map(async (candidate) => {
-					let successCount = 0;
-					let totalPing = 0;
-					let failCount = 0;
-					for(let t = 0; t < 5; t++) {
-						const controller = new AbortController();
-						const timeoutId = setTimeout(() => controller.abort(), 3500);
-						try {
-							const testRes = await fetch("/api/test-proxy", {
-								method: "POST",
-								headers: { "Content-Type": "application/json" },
-								body: JSON.stringify({ proxy: candidate }),
-								signal: controller.signal
-							});
-							clearTimeout(timeoutId);
-							const testData = await testRes.json();
-							if (testRes.ok && testData.success) {
-								successCount++;
-								totalPing += testData.ping;
-							} else {
-								failCount++;
-							}
-						} catch (err) {
-							clearTimeout(timeoutId);
-							failCount++;
-						}
-						if (failCount > 2) break;
-					}
-					if (successCount > 0) {
-						return { proxy: candidate, successCount: successCount, avgPing: totalPing / successCount };
-					}
-					throw new Error();
-				}));
-				const successfulProxies = testResults
-					.filter(r => r.status === "fulfilled")
-					.map(r => r.value)
-					.sort((a, b) => {
-						if (b.successCount !== a.successCount) {
-							return b.successCount - a.successCount;
-						}
-						return a.avgPing - b.avgPing;
-					});
-				if (successfulProxies.length > 0) {
-					const topCandidate = successfulProxies[0];
-					if (topCandidate.successCount >= 3) {
-						bestProxy = topCandidate.proxy;
-						break;
-					} else if (!fallbackProxy || topCandidate.successCount > fallbackProxy.successCount) {
-						fallbackProxy = topCandidate;
-					}
-				}
-			}
-			if (!bestProxy && fallbackProxy) {
-				bestProxy = fallbackProxy.proxy;
-			}
-			if (bestProxy) {
-				window.proxyFieldsData[window.activeProxyIndex || 0] = bestProxy;
-				if (typeof window.renderProxyFieldsUI === 'function') window.renderProxyFieldsUI();
-				const userProxyResult = document.getElementById("test-user-proxy-result");
-				if (userProxyResult) {
-					userProxyResult.innerText = "";
-				}
-				toggleProxySelectorModal(false);
-				showToast("پـروکـسـی با بهترین امتیاز لود شد.");
-				testUserSocksProxy();
-			} else {
-				alert("هیچ پـروکـسـی سالمی (حتی با یک پینگ موفق) یافت نشد.");
-			}
-		} else {
-			alert("پـروکـسـی برای این کشور یافت نشد.");
-		}
-	} catch (e) {
-		alert("خطا در دریافت لیست پـروکـسـی‌ها از سرور.");
-	} finally {
-		loadingState.classList.add("hidden");
-		formState.classList.remove("hidden");
-		fetchBtn.disabled = false;
-	}
-}
-const WORKER_DONATE_URL = "https://si-491177.taile4bcbb.ts.net/donate";
-		function toggleDonateModal(show) {
-			setModalState('donate-modal', show);
-			if (!show) {
-				document.getElementById('donate-proxy-input').value = '';
-				const resultSpan = document.getElementById('donate-result');
-				if (resultSpan) {
-					resultSpan.innerText = '';
-					resultSpan.className = 'inline-block mt-1 text-[11px] font-bold transition-colors break-words leading-relaxed empty:hidden';
-				}
-			}
-		}
-		async function testAndDonateProxy() {
-			const proxyInput = document.getElementById('donate-proxy-input').value.trim();
-			const btn = document.getElementById('donate-submit-btn');
-			const resultSpan = document.getElementById('donate-result');
-			if (!proxyInput) {
-				resultSpan.innerText = 'لطفاً پـروکـسـی را وارد کنید!';
-				resultSpan.className = 'text-[11px] font-bold text-red-500 w-full mt-1';
-				return;
-			}
-			if (!proxyInput.includes('@') || !proxyInput.split('@')[0].includes(':')) {
-				resultSpan.innerText = '❌ پـروکـسـی باید دارای نام کاربری و رمز عبور باشد';
-				resultSpan.className = 'text-[11px] font-bold text-red-500 w-full mt-1 break-words';
-				return;
-			}
-			btn.disabled = true;
-			btn.innerText = 'صبر کنید...';
-			resultSpan.innerText = 'در حال تست با اسکنر پـنـل...';
-			resultSpan.className = 'text-[11px] font-bold text-emerald-500 w-full mt-1';
-			const controller = new AbortController();
-			const timeoutId = setTimeout(() => controller.abort(), 6000);
-			try {
-				const testRes = await fetch('/api/test-proxy', {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ proxy: proxyInput }),
-					signal: controller.signal
-				});
-				clearTimeout(timeoutId);
-				const testData = await testRes.json();
-				if (!testRes.ok || !testData.success) {
-					throw new Error(testData.error || 'پـروکـسـی مسدود یا خاموش است');
-				}
-				resultSpan.innerText = 'در حال بررسی اختصاصی بودن پـروکـسـی...';
-				let protocol = "";
-				const protoMatch = proxyInput.match(/^(socks4|socks5|socks|http|https):\\/\\//i);
-				if (protoMatch) protocol = protoMatch[0];
-				const hostPort = proxyInput.substring(proxyInput.lastIndexOf('@') + 1);
-				const noAuthProxy = protocol + hostPort;
-				let isOpenProxy = false;
-				try {
-					const ctlNoAuth = new AbortController();
-					const tidNoAuth = setTimeout(() => ctlNoAuth.abort(), 4000);
-					const resNoAuth = await fetch('/api/test-proxy', {
-						method: 'POST',
-						headers: { 'Content-Type': 'application/json' },
-						body: JSON.stringify({ proxy: noAuthProxy }),
-						signal: ctlNoAuth.signal
-					});
-					clearTimeout(tidNoAuth);
-					const dataNoAuth = await resNoAuth.json();
-					if (resNoAuth.ok && dataNoAuth.success) {
-						isOpenProxy = true;
-					}
-				} catch(e) {}
-				if (isOpenProxy) {
-					throw new Error('این پـروکـسـی عمومی و بدون رمز است (الکی یوزرنیم و پسورد نزن!)');
-				}
-				const countryCode = testData.country || 'UN';
-				resultSpan.innerText = 'پـروکـسـی سالم و اختصاصی است! در حال ارسال (' + countryCode + ')...';
-				const donateResponse = await fetch(WORKER_DONATE_URL, {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({
-						proxy: proxyInput,
-						country: countryCode
-					})
-				});
-				const donateData = await donateResponse.json();
-				if (donateData.success) {
-					resultSpan.innerText = '✅ ' + donateData.message;
-					resultSpan.className = 'text-[11px] font-bold text-green-600 w-full mt-1';
-					document.getElementById('donate-proxy-input').value = '';
-				} else {
-					resultSpan.innerText = '❌ خطا: ' + donateData.error;
-					resultSpan.className = 'text-[11px] font-bold text-red-500 w-full mt-1 break-words';
-				}
-			} catch (error) {
-				clearTimeout(timeoutId);
-				let errorMsg = error.message;
-				if (error.name === 'AbortError') errorMsg = 'تایم‌اوت در تست پـروکـسـی';
-				resultSpan.innerText = '❌ خطا: ' + errorMsg;
-				resultSpan.className = 'text-[11px] font-bold text-red-500 w-full mt-1 break-words';
-			} finally {
-				btn.disabled = false;
-				btn.innerText = 'تست و اهدا';
-			}
-		}
-		function toggleSupportModal(show) {
-			const modal = document.getElementById('support-modal');
-			const content = modal.firstElementChild;
-			if (show) {
-				modal.classList.remove('opacity-0', 'pointer-events-none');
-				content.classList.remove('opacity-0', 'scale-95');
-			} else {
-				modal.classList.add('opacity-0', 'pointer-events-none');
-				content.classList.add('opacity-0', 'scale-95');
-			}
-		}
+
+		
+		
+		
+
+
+		
+		
+		
 window.addEventListener('click', (e) => {
 	if (window._modalMouseDownTarget && window._modalMouseDownTarget !== e.target) return;
-	if (e.target.id === 'proxy-selector-modal') toggleProxySelectorModal(false);
-	if (e.target.id === 'donate-modal') toggleDonateModal(false);
 });
 	</script>
 	${COMMON_WAVES_SCRIPT}
@@ -9199,6 +8159,7 @@ window.addEventListener('click', (e) => {
 	status: `<!DOCTYPE html>
 <html lang="fa" dir="rtl" class="dark">
 <head>
+	<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20viewBox%3D%220%200%2064%2064%22%20width%3D%2264%22%20height%3D%2264%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20aria-hidden%3D%22true%22%3E%3Cdefs%3E%3ClinearGradient%20id%3D%22alg%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%221%22%20y2%3D%221%22%3E%3Cstop%20offset%3D%220%22%20stop-color%3D%22%2322d3ee%22%2F%3E%3Cstop%20offset%3D%22.55%22%20stop-color%3D%22%236366f1%22%2F%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%23a855f7%22%2F%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2216%22%20fill%3D%22url(%23alg)%22%2F%3E%3Cpath%20d%3D%22M20%2047%20L32%2017%20L44%2047%22%20fill%3D%22none%22%20stroke%3D%22%23fff%22%20stroke-width%3D%225%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3Cpath%20d%3D%22M25.5%2037%20H38.5%22%20stroke%3D%22%23fff%22%20stroke-width%3D%225%22%20stroke-linecap%3D%22round%22%2F%3E%3Ccircle%20cx%3D%2232%22%20cy%3D%2212.5%22%20r%3D%223.5%22%20fill%3D%22%23fff%22%20opacity%3D%22.92%22%2F%3E%3C%2Fsvg%3E">
 	<meta charset="UTF-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1.0">
 	<title>وضعیت اشتراک کاربر</title>
@@ -9233,9 +8194,9 @@ window.addEventListener('click', (e) => {
 		<div class="absolute -right-12 -bottom-12 w-40 h-40 bg-purple-500/10 rounded-full blur-3xl pointer-events-none"></div>
 		<div class="text-center mb-8 relative z-10">
 			<div class="inline-flex items-center justify-center p-3 bg-blue-950/60 border border-blue-500 text-blue-400 rounded-md mb-4 shadow-[0_0_15px_rgba(59,130,246,0.4)]">
-				<svg class="w-8 h-8 text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
+				<svg viewBox="0 0 64 64" width="44" height="44" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="display:inline-block;vertical-align:middle"><defs><linearGradient id="alg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#22d3ee"/><stop offset=".55" stop-color="#6366f1"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#alg)"/><path d="M20 47 L32 17 L44 47" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><path d="M25.5 37 H38.5" stroke="#fff" stroke-width="5" stroke-linecap="round"/><circle cx="32" cy="12.5" r="3.5" fill="#fff" opacity=".92"/></svg>
 			</div>
-			<h1 class="text-xl font-bold tracking-tight text-gray-900 dark:text-white mb-1">پـنـل زئــوس - وضعیت اشتراک</h1>
+			<h1 class="text-xl font-bold tracking-tight text-gray-900 dark:text-white mb-1">پنل علیرضا - وضعیت اشتراک</h1>
 			<p id="display-username" class="text-sm font-bold text-blue-500 tracking-wide font-mono mb-2"></p>
 			<p id="display-flag" class="text-2xl font-bold tracking-wide mb-3" style="display:none;"></p>
 			<div id="live-connections-badge" style="display: none !important;">
@@ -9282,7 +8243,7 @@ window.addEventListener('click', (e) => {
 			<div class="bg-white/40 dark:bg-zinc-900/30 border border-gray-200 dark:border-amoled-border rounded-md p-3 shadow-sm flex flex-col justify-between">
 				<div class="flex justify-between items-center mb-2">
 					<span class="text-[10px] font-semibold text-gray-600 dark:text-zinc-400 flex items-center gap-1">
-						<svg class="w-3.5 h-3.5 text-green-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
+						<svg class="w-3.5 h-3.5 text-green-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3l1.9 5.6 5.6 1.9-5.6 1.9L12 18l-1.9-5.6-5.6-1.9 5.6-1.9z"></path></svg>
 						ریکوئست‌ها
 					</span>
 					<span id="req-pct" class="text-[10px] font-bold text-gray-800 dark:text-zinc-200">۰٪</span>
@@ -9327,7 +8288,7 @@ window.addEventListener('click', (e) => {
 					<span class="text-amber-500">نمایش</span>
 				</button>
 				<button onclick="copyvIeesConfig()" class="w-full flex justify-between items-center px-4 py-3 bg-white dark:bg-amoled-card border border-gray-200 dark:border-amoled-border hover:border-blue-500 dark:hover:border-blue-500 rounded-md text-xs font-medium transition shadow-sm">
-					<span class="flex items-center gap-2"><svg class="w-4 h-4 text-blue-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg> کپی کـانفـیگ vIees (مستقیم)</span>
+					<span class="flex items-center gap-2"><svg class="w-4 h-4 text-blue-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3l1.9 5.6 5.6 1.9-5.6 1.9L12 18l-1.9-5.6-5.6-1.9 5.6-1.9z"></path></svg> کپی کـانفـیگ vIees (مستقیم)</span>
 					<span class="text-blue-500">کپی</span>
 				</button>
 				<button onclick="copySingboxSub()" class="w-full flex justify-between items-center px-4 py-3 bg-white dark:bg-amoled-card border border-gray-200 dark:border-amoled-border hover:border-purple-500 dark:hover:border-purple-500 rounded-md text-xs font-medium transition shadow-sm">
@@ -9410,36 +8371,6 @@ window.addEventListener('click', (e) => {
 			<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path></svg>
 			دانلود تصویر QR
 		</button>
-	</div>
-</div>
-<div class="flex flex-col gap-4 mt-6 relative z-10">
-	<div class="flex flex-wrap items-center gap-3 sm:gap-4 justify-center">
-		<a href="https://github.com/aaaaaaaaaa" target="_blank" class="flex items-center gap-2 px-4 py-2 bg-white dark:bg-amoled-card border border-gray-200 dark:border-amoled-border rounded-full shadow-sm hover:shadow-md transition text-sm font-bold text-gray-700 dark:text-zinc-300 hover:text-black dark:hover:text-white group">
-			<svg class="w-5 h-5 group-hover:scale-110 transition" viewBox="0 0 24 24" fill="currentColor">
-				<path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.477 2 12c0 4.42 2.87 8.17 6.84 9.5.5.08.66-.23.66-.5v-1.69c-2.77.6-3.36-1.34-3.36-1.34-.46-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.6.07-.6 1 .07 1.53 1.03 1.53 1.03.87 1.52 2.34 1.07 2.91.83.09-.65.35-1.09.63-1.34-2.22-.25-4.55-1.11-4.55-4.92 0-1.11.38-2 1.03-2.71-.1-.25-.45-1.29.1-2.64 0 0 .84-.27 2.75 1.02.79-.22 1.65-.33 2.5-.33.85 0 1.71.11 2.5.33 1.91-1.29 2.75-1.02 2.75-1.02.55 1.35.2 2.39.1 2.64.65.71 1.03 1.6 1.03 2.71 0 3.82-2.34 4.66-4.57 4.91.36.31.69.92.69 1.85V21c0 .27.16.59.67.5C19.14 20.16 22 16.42 22 12A10 10 0 0012 2z"/>
-			</svg>
-			گیت‌هاب
-		</a>
-		<a href="https://t.me/aaaaaaaaaa" target="_blank" class="flex items-center gap-2 px-4 py-2 bg-white dark:bg-amoled-card border border-gray-200 dark:border-amoled-border rounded-full shadow-sm hover:shadow-md transition text-sm font-bold text-gray-700 dark:text-zinc-300 hover:text-sky-500 dark:hover:text-sky-400 group">
-			<svg class="w-5 h-5 text-sky-500 group-hover:scale-110 transition" viewBox="0 0 24 24" fill="currentColor">
-				<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm4.64 6.8c-.15 1.58-.8 5.42-1.13 7.19-.14.75-.42 1-.68 1.03-.58.05-1.02-.38-1.58-.75-.88-.58-1.38-.94-2.23-1.5-.99-.65-.35-1.01.22-1.59.15-.15 2.71-2.48 2.76-2.69a.2.2 0 00-.05-.18c-.06-.05-.14-.03-.21-.02-.09.02-1.49.94-4.22 2.79-.4.27-.76.41-1.08.4-.36-.01-1.04-.2-1.55-.37-.63-.2-1.12-.31-1.08-.66.02-.18.27-.36.74-.55 2.92-1.27 4.86-2.11 5.83-2.51 2.78-1.16 3.35-1.36 3.73-1.37.08 0 .27.02.39.12.1.08.13.19.14.27-.01.06.01.24 0 .24z"/>
-			</svg>
-			aaaaaaaaaa@
-		</a>
-	</div>
-	<div class="flex flex-wrap items-center gap-3 sm:gap-4 justify-center">
-		<a href="https://t.me/aaaaaaaaaa_BOT" target="_blank" class="flex items-center gap-2 px-4 py-2 bg-white dark:bg-amoled-card border border-gray-200 dark:border-amoled-border rounded-full shadow-sm hover:shadow-md transition text-sm font-bold text-amber-600 dark:text-amber-400 hover:text-amber-500 dark:hover:text-amber-300 group">
-			<svg class="w-5 h-5 text-amber-500 dark:text-amber-400 group-hover:scale-110 transition" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24">
-				<path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z"/>
-			</svg>
-			ساخت رایگان پـنـل
-		</a>
-		<a href="https://donatonion.ir-aaaaaaa.workers.dev" target="_blank" class="flex items-center gap-2 px-4 py-2 bg-white dark:bg-amoled-card border border-gray-200 dark:border-amoled-border rounded-full shadow-sm hover:shadow-md transition text-sm font-bold text-red-600 dark:text-red-400 hover:text-red-500 dark:hover:text-red-300 group">
-			<svg class="w-5 h-5 text-red-500 dark:text-red-400 group-hover:scale-110 transition" fill="currentColor" viewBox="0 0 24 24">
-				<path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3 9.24 3 10.91 3.81 12 5.08 13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/>
-			</svg>
-			دونیت
-		</a>
 	</div>
 </div>
 ${COMMON_TOAST_HTML}
