@@ -304,7 +304,7 @@ const INBOUND_CACHE_TTL = 8000;
 const INBOUND_FIELDS = [
 	"connection_type", "tls", "port", "ips", "fingerprint", "frag_len", "frag_int", "advanced_frag", "cipher_suites",
 	"tls_mask", "ech_config", "block_porn", "block_ads", "user_ipv6_enabled", "enable_direct", "user_socks5",
-	"user_proxy_iata", "ws_path", "ws_host", "sni", "address", "alpn", "pin_sha256", "verify_name", "sockopt",
+	"user_proxy_iata", "ws_path", "ws_host", "sni", "address", "alpn", "pin_sha256", "verify_name", "sockopt", "dns_server", "bypass_ir",
 ];
 const VALID_FINGERPRINTS = ["chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized", "unsafe"];
 // "*" = همه‌ی اینباندهای فعال، آرایه = فقط همون‌ها، خالی = هیچ‌کدوم
@@ -494,7 +494,7 @@ function normalizeInboundBody(b) {
 		if (x && (x.length > 300 || /[\s"'<>\\]/.test(x))) return bad("ECH نامعتبره");
 		v.ech_config = x || null;
 	}
-	for (const f of ["block_porn", "block_ads", "user_ipv6_enabled", "enable_direct", "auto_rotate_ip", "exclude_sub"]) {
+	for (const f of ["block_porn", "block_ads", "user_ipv6_enabled", "enable_direct", "auto_rotate_ip", "exclude_sub", "bypass_ir"]) {
 		if (b[f] !== undefined) v[f] = flag(b[f]);
 	}
 	if (b.user_socks5 !== undefined) {
@@ -527,9 +527,15 @@ function normalizeInboundBody(b) {
 		v.alpn = x || null;
 	}
 	if (b.pin_sha256 !== undefined) {
-		const x = String(b.pin_sha256 === null ? "" : b.pin_sha256).replace(/\s+/g, "");
-		if (x && !/^[0-9a-fA-F]{64}(,[0-9a-fA-F]{64})*$/.test(x)) return bad("Pinned Peer Cert SHA-256 باید هش ۶۴ رقمی hex باشه (چندتا با کاما)");
-		v.pin_sha256 = x || null;
+		const raw = String(b.pin_sha256 === null ? "" : b.pin_sha256);
+		const toks = raw.split(/[,\s;]+/).map((t) => t.replace(/^sha-?256[:=\/]?/i, "").replace(/[:\-]/g, "").toLowerCase()).filter(Boolean);
+		if (toks.some((t) => !/^[0-9a-f]{64}$/.test(t))) return bad("Pinned Peer Cert: هر هش باید ۶۴ رقم hex باشه (چندتا با کاما جدا کن؛ فرمت دوره‌دار AA:BB:... هم قبوله)");
+		v.pin_sha256 = toks.length ? Array.from(new Set(toks)).join(",") : null;
+	}
+	if (b.dns_server !== undefined) {
+		const x = String(b.dns_server === null ? "" : b.dns_server).trim();
+		if (x && !/^(?:(?:https|tls|udp|tcp):\/\/)?[A-Za-z0-9.:\/_?=&%\[\]-]{3,200}$/.test(x)) return bad("آدرس DNS نامعتبره (IP یا آدرس DoH مثل https://dns.google/dns-query)");
+		v.dns_server = x || null;
 	}
 	if (b.sockopt !== undefined) {
 		let o = b.sockopt;
@@ -1600,7 +1606,7 @@ const INBOUNDS_TABLE_SQL = "CREATE TABLE IF NOT EXISTS inbounds (id INTEGER PRIM
 // کاربرهای قدیمی (که تنظیمات اتصال رو روی خودشون داشتن) بر اساس تنظیمات مشابه گروه‌بندی می‌شن و برای هر گروه یه اینباند ساخته می‌شه.
 // لینک‌های قدیمی کاربرها (بدون /ib) همچنان با تنظیمات خودشون کار می‌کنن.
 async function ensureInboundColumns(db) {
-	const cols = [["ws_path", "TEXT"], ["ws_host", "TEXT"], ["sni", "TEXT"], ["address", "TEXT"], ["alpn", "TEXT"], ["pin_sha256", "TEXT"], ["verify_name", "TEXT"], ["sockopt", "TEXT"], ["exclude_sub", "INTEGER DEFAULT 0"]];
+	const cols = [["ws_path", "TEXT"], ["ws_host", "TEXT"], ["sni", "TEXT"], ["address", "TEXT"], ["alpn", "TEXT"], ["pin_sha256", "TEXT"], ["verify_name", "TEXT"], ["sockopt", "TEXT"], ["exclude_sub", "INTEGER DEFAULT 0"], ["dns_server", "TEXT"], ["bypass_ir", "INTEGER DEFAULT 0"]];
 	const r = await db.prepare("PRAGMA table_info(inbounds)").all();
 	const have = new Set(((r && r.results) || []).map((x) => x.name));
 	for (const [n, d] of cols) {
@@ -1608,6 +1614,7 @@ async function ensureInboundColumns(db) {
 			try { await db.prepare("ALTER TABLE inbounds ADD COLUMN " + n + " " + d).run(); } catch (e) {}
 		}
 	}
+	return !have.has("ws_path");
 }
 async function groupLegacyUsersIntoInbounds(db) {
 	const { results: legacy } = await db.prepare("SELECT * FROM users WHERE inbound_ids IS NULL").all();
@@ -1649,7 +1656,7 @@ async function groupLegacyUsersIntoInbounds(db) {
 let schemaEnsured = false;
 let schemaPromise = null;
 let schemaStartedAt = 0;
-const SCHEMA_VERSION = "6";
+const SCHEMA_VERSION = "7";
 let cachedPanelPassword = null;
 const DbService = {
 	async ensureSchema(db) {
@@ -1736,8 +1743,9 @@ const DbService = {
 			try {
 				await db.prepare(INBOUNDS_TABLE_SQL).run();
 			} catch (e) {}
+			let wsAdded = false;
 			try {
-				await ensureInboundColumns(db);
+				wsAdded = await ensureInboundColumns(db);
 			} catch (e) {}
 			try {
 				await db.prepare("CREATE TABLE IF NOT EXISTS user_hwids (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT, hwid TEXT, ua TEXT, first_seen INTEGER, last_seen INTEGER, UNIQUE(username, hwid))").run();
@@ -1745,11 +1753,13 @@ const DbService = {
 			try {
 				await db.prepare("UPDATE users SET sub_token = lower(hex(randomblob(12))) WHERE sub_token IS NULL OR sub_token = ''").run();
 			} catch (e) {}
+			let groupedN = 0;
 			try {
-				await groupLegacyUsersIntoInbounds(db);
+				groupedN = await groupLegacyUsersIntoInbounds(db);
 			} catch (e) {}
 			try {
-				await db.prepare("UPDATE inbounds SET ws_path = '/' || lower(hex(randomblob(4))) WHERE ws_path IS NULL OR ws_path = ''").run();
+				// فقط برای اینباندهای تازه‌مهاجرت‌شده یا وقتی ستون Path تازه ساخته شده؛ اینباندی که عمداً بدون Path ذخیره شده دست نمی‌خوره
+				if (wsAdded || groupedN > 0) await db.prepare("UPDATE inbounds SET ws_path = '/' || lower(hex(randomblob(4))) WHERE ws_path IS NULL OR ws_path = ''").run();
 			} catch (e) {}
 			try {
 				// یک‌بار: کاربرهای قدیمی که تروجان داشتن (trojan_hash پر بود) تو لیست پروتکل هم تروجان بگیرن تا رفتارشون عوض نشه
@@ -2029,8 +2039,12 @@ const SubscriptionService = {
 		const outbounds = [];
 		let blockPorn = false;
 		let blockAds = false;
+		let dnsChoice = "";
+		let bypassIr = false;
 		for (const ib of inbounds || []) {
 			const eff = applyInboundToUser(user, ib);
+			if (!dnsChoice && eff.dns_server) dnsChoice = String(eff.dns_server);
+			if (eff.bypass_ir === 1) bypassIr = true;
 			if (eff.block_porn === 1) blockPorn = true;
 			if (eff.block_ads === 1) blockAds = true;
 			const { ips, ports } = inboundIpsPorts(eff, host);
@@ -2069,12 +2083,14 @@ const SubscriptionService = {
 		}
 		const outboundsList = outbounds.map((o) => o.tag);
 		let targetDns = "udp://8.8.8.8";
+		const DNS_PRESETS = { google: "https://8.8.8.8/dns-query", cloudflare: "https://1.1.1.1/dns-query", quad9: "https://9.9.9.9/dns-query", adguard: "https://94.140.14.14/dns-query" };
+		if (dnsChoice) targetDns = DNS_PRESETS[dnsChoice] || (/^[a-z]+:\/\//i.test(dnsChoice) ? dnsChoice : "udp://" + dnsChoice);
 		if (blockPorn && blockAds) targetDns = "udp://94.140.14.15";
 		else if (blockPorn) targetDns = "udp://1.1.1.3";
 		else if (blockAds) targetDns = "udp://94.140.14.14";
 		const config = {
 			log: { disabled: false, level: "info" },
-			dns: { servers: [{ tag: "remote-dns", address: targetDns, detour: outboundsList.length > 0 ? "proxy" : "direct" }], final: "remote-dns", independent_cache: true },
+			dns: { servers: [{ tag: "remote-dns", address: targetDns, detour: outboundsList.length > 0 ? "proxy" : "direct" }, ...(bypassIr ? [{ tag: "local-dns", address: "local", detour: "direct" }] : [])], ...(bypassIr ? { rules: [{ domain_suffix: [".ir"], server: "local-dns" }] } : {}), final: "remote-dns", independent_cache: true },
 			inbounds: [{ type: "tun", tag: "tun-in", interface_name: "tun0", address: ["172.19.0.1/30", "fdfe:dcba:9876::1/126"], auto_route: true, strict_route: true, stack: "mixed" }],
 			outbounds: [
 				{ type: "selector", tag: "proxy", outbounds: outboundsList.length > 0 ? outboundsList : ["direct"] },
@@ -2087,6 +2103,7 @@ const SubscriptionService = {
 					{ protocol: "dns", action: "hijack-dns" },
 					{ port: 53, action: "hijack-dns" },
 					{ protocol: "icmp", outbound: "direct" },
+					...(bypassIr ? [{ domain_suffix: [".ir"], outbound: "direct" }] : []),
 				],
 				auto_detect_interface: true,
 				final: outboundsList.length > 0 ? "proxy" : "direct",
@@ -4082,11 +4099,23 @@ const COMMON_HEAD = `
 		theme: {
 			extend: {
 				fontFamily: { sans: ['Vazirmatn', 'sans-serif'] },
-				colors: { amoled: { bg: '#000105', card: '#040914', input: '#081224', border: '#102040' } }
+				colors: { amoled: { bg: 'rgb(var(--am-bg) / <alpha-value>)', card: 'rgb(var(--am-card) / <alpha-value>)', input: 'rgb(var(--am-input) / <alpha-value>)', border: 'rgb(var(--am-border) / <alpha-value>)' } }
 			}
 		}
 	}
 </script>
+<style id="alis-theme-css">
+	:root{--am-bg:0 1 5;--am-card:4 9 20;--am-input:8 18 36;--am-border:16 32 64;}
+	html[data-theme="oled"]{--am-bg:0 0 0;--am-card:8 8 8;--am-input:18 18 18;--am-border:38 38 38;}
+	html[data-theme="slate"]{--am-bg:10 16 29;--am-card:15 23 42;--am-input:22 32 56;--am-border:36 50 80;}
+	html[data-theme="dusk"]{--am-bg:21 17 16;--am-card:30 24 22;--am-input:40 32 29;--am-border:64 52 46;}
+	html[data-theme="forest"]{--am-bg:4 12 9;--am-card:8 22 17;--am-input:12 32 25;--am-border:22 54 42;}
+	html[data-theme="violet"]{--am-bg:9 5 18;--am-card:17 10 33;--am-input:25 15 48;--am-border:48 30 90;}
+	html[data-font="system"] body,html[data-font="system"] button,html[data-font="system"] input,html[data-font="system"] select,html[data-font="system"] textarea{font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif !important}
+	html[data-font="tahoma"] body,html[data-font="tahoma"] button,html[data-font="tahoma"] input,html[data-font="tahoma"] select,html[data-font="tahoma"] textarea{font-family:Tahoma,"Segoe UI",sans-serif !important}
+	html[data-font="mono"] body,html[data-font="mono"] button,html[data-font="mono"] input,html[data-font="mono"] select,html[data-font="mono"] textarea{font-family:ui-monospace,Menlo,Consolas,monospace !important}
+</style>
+<script>try{var __t=localStorage.getItem('alis_theme'),__f=localStorage.getItem('alis_font'),__z=localStorage.getItem('alis_fs');if(__t)document.documentElement.setAttribute('data-theme',__t);if(__f)document.documentElement.setAttribute('data-font',__f);if(__z)document.documentElement.style.fontSize=__z+'px';}catch(e){}</script>
 <style>
 	.cursor-wrapper {
 		pointer-events: none;
@@ -4720,7 +4749,7 @@ const HTML_TEMPLATES = {
 			<div class="flex flex-row flex-wrap justify-center items-center gap-3 w-full md:w-auto">
 				<h1 class="text-lg font-bold flex items-center gap-2" dir="ltr">
 					<svg viewBox="0 0 64 64" width="26" height="26" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="display:inline-block;vertical-align:middle"><defs><linearGradient id="alg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#22d3ee"/><stop offset=".55" stop-color="#6366f1"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#alg)"/><path d="M20 47 L32 17 L44 47" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><path d="M25.5 37 H38.5" stroke="#fff" stroke-width="5" stroke-linecap="round"/><circle cx="32" cy="12.5" r="3.5" fill="#fff" opacity=".92"/></svg> A L I S
-					<span id="panel-version" class="text-xs px-2 py-0.5 font-semibold bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-400 rounded-full">v1.11.4</span>
+					<span id="panel-version" class="text-xs px-2 py-0.5 font-semibold bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-400 rounded-full">v4.0.1</span>
 				</h1>
 				
 			</div>
@@ -4737,6 +4766,9 @@ const HTML_TEMPLATES = {
 					<svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
 						<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path>
 					</svg>
+				</button>
+				<button onclick="openThemeModal()" class="p-2 rounded-md bg-purple-50 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-900 hover:bg-purple-100 dark:hover:bg-purple-900/50 transition-all duration-200 text-purple-600 dark:text-purple-400 shadow-sm" title="پوسته و فونت">
+					<svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 21a4 4 0 01-4-4V5a2 2 0 012-2h4a2 2 0 012 2v12a4 4 0 01-4 4zm0 0h12a2 2 0 002-2v-4a2 2 0 00-2-2h-2.343M11 7.343l1.657-1.657a2 2 0 012.828 0l2.829 2.829a2 2 0 010 2.828l-8.486 8.485M7 17h.01"></path></svg>
 				</button>
 				<button id="grayscale-toggle"
 						class="p-2 rounded-md
@@ -5022,7 +5054,7 @@ const HTML_TEMPLATES = {
 						</div>
 						<div>
 							<div class="flex items-center justify-between mb-1">
-								<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400">Path <span class="font-mono text-gray-400">/stream/aaaaaaaaaa/…</span></label>
+								<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400">Path (مسیر اختصاصی کاربر)</label>
 								<button type="button" onclick="alisFillOne('path')" class="text-[10px] font-bold text-blue-600 dark:text-blue-400">🎲 تصادفی</button>
 							</div>
 							<input type="text" id="um-path" dir="ltr" maxlength="32" spellcheck="false" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-mono font-semibold text-gray-800 dark:text-zinc-100 shadow-sm">
@@ -5175,6 +5207,31 @@ const HTML_TEMPLATES = {
 				<button type="button" onclick="closeUserModal()" class="px-5 py-2.5 bg-transparent border-2 border-red-500 text-red-600 dark:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 font-bold rounded-xl text-sm transition">انصراف</button>
 			</div>
 		</form>
+	</div>
+</div>
+<div id="theme-modal" class="fixed inset-0 z-50 flex items-center justify-center p-3 bg-black/75 backdrop-blur-sm opacity-0 pointer-events-none transition-opacity duration-200 ease-out">
+	<div class="w-full max-w-md bg-white dark:bg-amoled-card border border-gray-200 dark:border-amoled-border rounded-2xl shadow-2xl overflow-hidden transition-[opacity,transform] duration-200 opacity-0 scale-95 ease-out transform-gpu">
+		<div class="px-5 py-4 border-b border-gray-200 dark:border-amoled-border flex justify-between items-center bg-gray-50/70 dark:bg-amoled-bg/60">
+			<h3 class="font-black text-gray-900 dark:text-zinc-100 text-sm">🎨 پوسته، فونت و اندازه</h3>
+			<button type="button" onclick="closeThemeModal()" class="p-2 rounded-lg border-2 border-red-500 text-red-600 dark:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 transition-all"><svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg></button>
+		</div>
+		<div class="p-5 space-y-5">
+			<div>
+				<p class="text-[11px] font-black text-gray-600 dark:text-zinc-300 mb-2">پالت رنگ حالت تاریک</p>
+				<div class="grid grid-cols-3 gap-2"><button type="button" id="theme-sw-obsidian" onclick="alisSetTheme('obsidian')" class="flex flex-col items-center gap-1.5 p-2 rounded-xl border-2 border-transparent transition"><span class="w-12 h-12 rounded-xl border border-gray-400/40 flex items-end justify-end p-1" style="background:rgb(0 1 5)"><span class="w-6 h-6 rounded-lg" style="background:rgb(4 9 20)"></span></span><span class="text-[10px] font-bold text-gray-700 dark:text-zinc-300">Obsidian</span></button><button type="button" id="theme-sw-oled" onclick="alisSetTheme('oled')" class="flex flex-col items-center gap-1.5 p-2 rounded-xl border-2 border-transparent transition"><span class="w-12 h-12 rounded-xl border border-gray-400/40 flex items-end justify-end p-1" style="background:rgb(0 0 0)"><span class="w-6 h-6 rounded-lg" style="background:rgb(8 8 8)"></span></span><span class="text-[10px] font-bold text-gray-700 dark:text-zinc-300">OLED</span></button><button type="button" id="theme-sw-slate" onclick="alisSetTheme('slate')" class="flex flex-col items-center gap-1.5 p-2 rounded-xl border-2 border-transparent transition"><span class="w-12 h-12 rounded-xl border border-gray-400/40 flex items-end justify-end p-1" style="background:rgb(10 16 29)"><span class="w-6 h-6 rounded-lg" style="background:rgb(15 23 42)"></span></span><span class="text-[10px] font-bold text-gray-700 dark:text-zinc-300">Slate</span></button><button type="button" id="theme-sw-dusk" onclick="alisSetTheme('dusk')" class="flex flex-col items-center gap-1.5 p-2 rounded-xl border-2 border-transparent transition"><span class="w-12 h-12 rounded-xl border border-gray-400/40 flex items-end justify-end p-1" style="background:rgb(21 17 16)"><span class="w-6 h-6 rounded-lg" style="background:rgb(30 24 22)"></span></span><span class="text-[10px] font-bold text-gray-700 dark:text-zinc-300">Dusk</span></button><button type="button" id="theme-sw-forest" onclick="alisSetTheme('forest')" class="flex flex-col items-center gap-1.5 p-2 rounded-xl border-2 border-transparent transition"><span class="w-12 h-12 rounded-xl border border-gray-400/40 flex items-end justify-end p-1" style="background:rgb(4 12 9)"><span class="w-6 h-6 rounded-lg" style="background:rgb(8 22 17)"></span></span><span class="text-[10px] font-bold text-gray-700 dark:text-zinc-300">Forest</span></button><button type="button" id="theme-sw-violet" onclick="alisSetTheme('violet')" class="flex flex-col items-center gap-1.5 p-2 rounded-xl border-2 border-transparent transition"><span class="w-12 h-12 rounded-xl border border-gray-400/40 flex items-end justify-end p-1" style="background:rgb(9 5 18)"><span class="w-6 h-6 rounded-lg" style="background:rgb(17 10 33)"></span></span><span class="text-[10px] font-bold text-gray-700 dark:text-zinc-300">Violet</span></button></div>
+			</div>
+			<div>
+				<p class="text-[11px] font-black text-gray-600 dark:text-zinc-300 mb-2">فونت</p>
+				<select id="theme-font" onchange="alisSetFont(this.value)" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg text-xs font-semibold text-gray-800 dark:text-zinc-100 cursor-pointer">
+					<option value="vazir">Vazirmatn (پیش‌فرض)</option><option value="system">فونت سیستم</option><option value="tahoma">Tahoma</option><option value="mono">Monospace</option>
+				</select>
+			</div>
+			<div>
+				<div class="flex items-center justify-between mb-2"><p class="text-[11px] font-black text-gray-600 dark:text-zinc-300">اندازه‌ی متن</p><span id="theme-fs-label" class="text-[11px] font-mono font-bold text-gray-500 dark:text-zinc-400">16px</span></div>
+				<input type="range" id="theme-fs" min="13" max="19" step="1" value="16" oninput="alisSetFs(this.value)" class="w-full" style="accent-color:#6366f1">
+			</div>
+			<button type="button" onclick="alisResetTheme()" class="w-full py-2 rounded-lg border-2 border-gray-300 dark:border-zinc-700 text-xs font-bold text-gray-700 dark:text-zinc-300 hover:bg-gray-50 dark:hover:bg-zinc-800">بازگشت به پیش‌فرض</button>
+		</div>
 	</div>
 </div>
 <div id="pwa-install-modal" class="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/70 opacity-0 pointer-events-none transition-opacity duration-200 ease-out">
@@ -5383,7 +5440,7 @@ const HTML_TEMPLATES = {
 								<div>
 									<div class="flex items-center justify-between mb-1">
 										<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400">Path (پیشوند مسیر؛ بعدش مسیر اختصاصی هر کاربر اضافه می‌شه)</label>
-										<button type="button" onclick="alisRandomWsPath()" class="text-[10px] font-bold text-blue-600 dark:text-blue-400">🎲 تصادفی</button>
+										<div class="flex items-center gap-3"><label class="flex items-center gap-1 text-[10px] font-bold text-gray-600 dark:text-zinc-300 cursor-pointer"><input type="checkbox" id="input-ws-path-toggle" checked onchange="toggleWsPath(this.checked)" style="accent-color:#16a34a">فعال</label><button type="button" onclick="alisRandomWsPath()" class="text-[10px] font-bold text-blue-600 dark:text-blue-400">🎲 تصادفی</button></div>
 									</div>
 									<input type="text" id="input-ws-path" dir="ltr" spellcheck="false" maxlength="80" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-mono font-semibold text-gray-800 dark:text-zinc-100 shadow-sm">
 								</div>
@@ -5454,7 +5511,15 @@ const HTML_TEMPLATES = {
 								</div>
 							</div>
 							<div class="p-4 bg-gray-50/70 dark:bg-amoled-input/30 border border-gray-200/70 dark:border-amoled-border rounded-xl space-y-3">
-								<label class="text-xs font-black text-gray-700 dark:text-zinc-200 flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-fuchsia-500"></span>ECH</label>
+								<label class="flex items-center justify-between gap-3 cursor-pointer select-none">
+									<span class="text-xs font-black text-gray-700 dark:text-zinc-200 flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-fuchsia-500"></span>ECH</span>
+									<span class="relative inline-flex items-center">
+										<input type="checkbox" id="input-ech-toggle" onchange="toggleEchBox(this.checked)" class="sr-only peer">
+										<span class="w-9 h-5 bg-gray-200 rounded-full peer dark:bg-zinc-700 peer-checked:bg-fuchsia-600 transition-colors"></span>
+										<span class="absolute top-[2px] right-[2px] w-4 h-4 bg-white rounded-full transition-transform peer-checked:-translate-x-4"></span>
+									</span>
+								</label>
+								<div id="ech-box" class="hidden space-y-3">
 								<div>
 									<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">ECH config list (فرمت داینامیک: دامنه+DoH)</label>
 									<input type="text" id="input-ech-config" dir="ltr" spellcheck="false" placeholder="cloudflare-ech.com+https://dns.alidns.com/dns-query" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-mono font-semibold text-gray-800 dark:text-zinc-100 shadow-sm">
@@ -5468,10 +5533,11 @@ const HTML_TEMPLATES = {
 									<option value="cloudflare-ech.com+https://doh.pub/dns-query">DNSPod · doh.pub</option>
 								</select>
 							</div>
+							</div>
 							<div class="p-4 bg-gray-50/70 dark:bg-amoled-input/30 border border-gray-200/70 dark:border-amoled-border rounded-xl space-y-3">
 								<label class="text-xs font-black text-gray-700 dark:text-zinc-200 flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-amber-500"></span>اعتبارسنجی گواهی سرور (اختیاری)</label>
 								<div>
-									<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">Pinned Peer Cert SHA-256 (هش hex، چندتا با کاما)</label>
+									<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1"><bdi dir="ltr">Pinned Peer Cert SHA-256</bdi> <span>(هش ۶۴ رقمی hex؛ چندتا با کاما؛ فرمت AA:BB:… هم قبوله)</span></label>
 									<input type="text" id="input-pin-sha256" dir="ltr" spellcheck="false" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-mono font-semibold text-gray-800 dark:text-zinc-100 shadow-sm">
 								</div>
 								<div>
@@ -5768,6 +5834,21 @@ const HTML_TEMPLATES = {
 								</div>
 							</div>
 							
+						<div class="p-4 bg-gray-50/70 dark:bg-amoled-input/30 border border-gray-200/70 dark:border-amoled-border rounded-xl space-y-3">
+							<label class="text-xs font-black text-gray-700 dark:text-zinc-200 flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-cyan-500"></span>Sing-box: DNS و مسیریابی</label>
+							<p class="text-[10px] font-medium text-gray-500 dark:text-zinc-400">فقط روی خروجی Sing-box اثر داره؛ لینک‌های v2ray/Xray چنین تنظیماتی ندارن. فیلتر محتوا (تب Basics) همچنان DNS خودش رو جایگزین می‌کنه.</p>
+							<div>
+								<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">DNS سرور داخل تونل</label>
+								<select id="input-dns-server" onchange="alisDnsChanged()" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-semibold text-gray-800 dark:text-zinc-100 shadow-sm cursor-pointer">
+									<option value="">پیش‌فرض (Google 8.8.8.8)</option><option value="google">Google DoH</option><option value="cloudflare">Cloudflare DoH</option><option value="quad9">Quad9 DoH</option><option value="adguard">AdGuard DoH (بلاک تبلیغ)</option><option value="custom">سفارشی…</option>
+								</select>
+								<input type="text" id="input-dns-custom" dir="ltr" spellcheck="false" placeholder="https://dns.example/dns-query یا 9.9.9.11" class="hidden mt-2 w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-semibold text-gray-800 dark:text-zinc-100 shadow-sm font-mono">
+							</div>
+							<label class="flex items-center justify-between gap-3 p-2.5 rounded-lg border border-gray-200 dark:border-amoled-border bg-white dark:bg-slate-900 cursor-pointer">
+								<span class="text-[11px] font-bold text-gray-700 dark:text-zinc-300">Bypass IR: سایت‌های .ir مستقیم و بدون پروکسی</span>
+								<span class="relative inline-flex items-center"><input type="checkbox" id="input-bypass-ir" class="sr-only peer"><span class="w-8 h-4 bg-gray-200 rounded-full peer dark:bg-zinc-700 peer-checked:bg-cyan-500 transition-colors"></span><span class="absolute top-[2px] right-[2px] w-3 h-3 bg-white rounded-full transition-transform peer-checked:-translate-x-4"></span></span>
+							</label>
+						</div>
 						</div>
 					</div>
 				</div>
@@ -6668,8 +6749,9 @@ async function cloneInbound(id) {
 	var ib = (window.allInbounds || []).find(function(x) { return x.id === Number(id); });
 	if (!ib) return;
 	var body = {};
-	['connection_type', 'port', 'ips', 'fingerprint', 'frag_len', 'frag_int', 'advanced_frag', 'cipher_suites', 'tls_mask', 'ech_config', 'block_porn', 'block_ads', 'user_ipv6_enabled', 'enable_direct', 'user_socks5', 'user_proxy_iata', 'auto_rotate_user_proxy', 'auto_rotate_ip', 'rotate_time', 'ip_operator', 'ip_count'].forEach(function(k) { body[k] = ib[k]; });
-	body.name = (ib.name + ' (copy)').slice(0, 40);
+	['connection_type', 'port', 'ips', 'fingerprint', 'frag_len', 'frag_int', 'advanced_frag', 'cipher_suites', 'tls_mask', 'ech_config', 'block_porn', 'block_ads', 'user_ipv6_enabled', 'enable_direct', 'user_socks5', 'user_proxy_iata', 'auto_rotate_ip', 'rotate_time', 'ip_operator', 'ip_count', 'ws_host', 'sni', 'address', 'alpn', 'pin_sha256', 'verify_name', 'sockopt', 'dns_server', 'bypass_ir', 'exclude_sub', 'sort_order'].forEach(function(k) { body[k] = ib[k]; });
+	body.name = Array.from(ib.name + ' (copy)').slice(0, 60).join('');
+	body.ws_path = ib.ws_path ? '/' + window.alisRandHex(4) : '';
 	if (await alisApi('/api/inbounds', 'POST', body)) {
 		alert('✅ اینباند کپی شد.');
 		await loadUsers(true);
@@ -6731,11 +6813,12 @@ async function saveInbound(event) {
 		ip_operator: document.getElementById('hidden-ip-operator').value || 'all',
 		ip_count: parseInt(document.getElementById('hidden-ip-count').value) || 20,
 		advanced_frag: adv('input-advanced-frag') || null, cipher_suites: adv('input-cipher-suites') || null, tls_mask: adv('input-tls-mask') || null,
-		ech_config: gv('input-ech-config') || null, protocols: protocols,
-		ws_host: gv('input-ws-host') || host, ws_path: gv('input-ws-path') || ('/' + window.alisRandHex(4)),
+		ech_config: (gc('input-ech-toggle') ? gv('input-ech-config') : '') || null, protocols: protocols,
+		ws_host: gv('input-ws-host') || host, ws_path: gc('input-ws-path-toggle') ? (gv('input-ws-path') || ('/' + window.alisRandHex(4))) : '',
 		sni: gv('input-sni') || host, address: gv('input-address') || host, alpn: alpnList.join(','),
 		pin_sha256: gv('input-pin-sha256'), verify_name: gv('input-verify-name'), sockopt: sock,
-		sort_order: parseInt(gv('input-sort-order'), 10) || 0, exclude_sub: gc('input-exclude-sub') ? 1 : 0
+		sort_order: parseInt(gv('input-sort-order'), 10) || 0, exclude_sub: gc('input-exclude-sub') ? 1 : 0,
+		dns_server: alisReadDns() || null, bypass_ir: gc('input-bypass-ir') ? 1 : 0
 	};
 	var url = isEditMode ? '/api/inbounds/' + Number(alisEditingInboundId) : '/api/inbounds';
 	var ok = await alisApi(url, isEditMode ? 'PUT' : 'POST', body);
@@ -6916,6 +6999,10 @@ function alisResetInboundExtra() {
 	if ($('input-ws-host')) $('input-ws-host').value = host;
 	if ($('input-sni')) $('input-sni').value = host;
 	alisRandomWsPath();
+	var wt = $('input-ws-path-toggle'); if (wt) wt.checked = true; toggleWsPath(true);
+	var et = $('input-ech-toggle'); if (et) et.checked = false; toggleEchBox(false);
+	if ($('input-dns-server')) $('input-dns-server').value = ''; if ($('input-dns-custom')) $('input-dns-custom').value = ''; alisDnsChanged();
+	if ($('input-bypass-ir')) $('input-bypass-ir').checked = false;
 	['input-alpn-h3', 'input-alpn-h2', 'input-alpn-http11', 'input-sockopt-toggle', 'input-sockopt-tfo', 'input-sockopt-mptcp', 'input-exclude-sub'].forEach(function(id) { if ($(id)) $(id).checked = false; });
 	if ($('input-sockopt-mark')) $('input-sockopt-mark').value = '0';
 	toggleSockoptBox(false);
@@ -6955,6 +7042,9 @@ function alisFillInboundExtra(ib) {
 	if ($('input-ech-config')) $('input-ech-config').value = ib.ech_config || '';
 	if ($('input-sort-order')) $('input-sort-order').value = ib.sort_order || 0;
 	if ($('input-exclude-sub')) $('input-exclude-sub').checked = ib.exclude_sub === 1;
+	var wt = $('input-ws-path-toggle'); if (wt) wt.checked = !!ib.ws_path; toggleWsPath(!!ib.ws_path);
+	var et = $('input-ech-toggle'); if (et) et.checked = !!ib.ech_config; toggleEchBox(!!ib.ech_config);
+	alisSetDns(ib.dns_server); if ($('input-bypass-ir')) $('input-bypass-ir').checked = ib.bypass_ir === 1;
 }
 // دکمه‌ی «آیپی سایت»: دامنه‌ی همون سایتی که الان باهاش پنل باز شده می‌ره توی باکس آیپی تمیز
 function alisSiteIp() {
@@ -7928,8 +8018,8 @@ async function testUserSocksProxy() {
 				window.location.reload();
 			}
 		}
-const CURRENT_VERSION = '3.1.1';
-const UPDATE_FIX = "constsCURRENT_VERSION='d.d.d'";
+const CURRENT_VERSION = '4.0.1';
+
 		
 		
 		async function toggleGfx(isChecked) {
@@ -8130,6 +8220,7 @@ document.addEventListener('DOMContentLoaded', () => {
 				if (window._modalMouseDownTarget && window._modalMouseDownTarget !== e.target) return;
 				if (e.target.id === 'user-modal') toggleModal(false);
 				if (e.target.id === 'user-edit-modal') closeUserModal();
+				if (e.target.id === 'theme-modal') closeThemeModal();
 				if (e.target.id === 'ip-selector-modal') toggleIpSelectorModal(false);
 				if (e.target.id === 'settings-modal') toggleSettingsModal(false);
 				if (e.target.id === 'qr-modal') toggleQrModal(false);
@@ -8152,7 +8243,57 @@ document.addEventListener('DOMContentLoaded', () => {
 window.addEventListener('click', (e) => {
 	if (window._modalMouseDownTarget && window._modalMouseDownTarget !== e.target) return;
 });
-	</script>
+	
+function toggleWsPath(on) { var el = document.getElementById('input-ws-path'); if (el) { el.disabled = !on; el.classList.toggle('opacity-50', !on); } }
+function toggleEchBox(on) { var b = document.getElementById('ech-box'); if (b) b.classList.toggle('hidden', !on); }
+function alisDnsChanged() {
+	var s = document.getElementById('input-dns-server'), c = document.getElementById('input-dns-custom');
+	if (c) c.classList.toggle('hidden', !s || s.value !== 'custom');
+}
+function alisReadDns() {
+	var s = (document.getElementById('input-dns-server') || {}).value || '';
+	if (s === 'custom') return ((document.getElementById('input-dns-custom') || {}).value || '').trim();
+	return s;
+}
+function alisSetDns(v) {
+	var s = document.getElementById('input-dns-server'), c = document.getElementById('input-dns-custom');
+	var presets = ['', 'google', 'cloudflare', 'quad9', 'adguard'];
+	if (!s) return;
+	if (!v || presets.indexOf(v) !== -1) { s.value = v || ''; if (c) c.value = ''; }
+	else { s.value = 'custom'; if (c) c.value = v; }
+	alisDnsChanged();
+}
+var ALIS_THEMES = ['obsidian', 'oled', 'slate', 'dusk', 'forest', 'violet'];
+function alisSyncThemeUI() {
+	var t = ''; var f = ''; var z = '';
+	try { t = localStorage.getItem('alis_theme') || 'obsidian'; f = localStorage.getItem('alis_font') || 'vazir'; z = localStorage.getItem('alis_fs') || '16'; } catch (e) {}
+	ALIS_THEMES.forEach(function(id) { var b = document.getElementById('theme-sw-' + id); if (b) b.style.borderColor = id === t ? '#6366f1' : 'transparent'; });
+	var fe = document.getElementById('theme-font'); if (fe) fe.value = f;
+	var fs = document.getElementById('theme-fs'); if (fs) fs.value = z;
+	var fl = document.getElementById('theme-fs-label'); if (fl) fl.innerText = z + 'px';
+}
+function openThemeModal() { alisSyncThemeUI(); setModalState('theme-modal', true); }
+function closeThemeModal() { setModalState('theme-modal', false); }
+function alisSetTheme(t) {
+	document.documentElement.setAttribute('data-theme', t);
+	try { localStorage.setItem('alis_theme', t); } catch (e) {}
+	alisSyncThemeUI();
+}
+function alisSetFont(f) {
+	if (f === 'vazir') document.documentElement.removeAttribute('data-font'); else document.documentElement.setAttribute('data-font', f);
+	try { localStorage.setItem('alis_font', f); } catch (e) {}
+}
+function alisSetFs(px) {
+	document.documentElement.style.fontSize = px + 'px';
+	try { localStorage.setItem('alis_fs', String(px)); } catch (e) {}
+	var fl = document.getElementById('theme-fs-label'); if (fl) fl.innerText = px + 'px';
+}
+function alisResetTheme() {
+	document.documentElement.removeAttribute('data-theme'); document.documentElement.removeAttribute('data-font'); document.documentElement.style.fontSize = '';
+	try { localStorage.removeItem('alis_theme'); localStorage.removeItem('alis_font'); localStorage.removeItem('alis_fs'); } catch (e) {}
+	alisSyncThemeUI();
+}
+</script>
 	${COMMON_WAVES_SCRIPT}
 	  </body>
 </html>`,
