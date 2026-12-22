@@ -304,7 +304,7 @@ const INBOUND_CACHE_TTL = 8000;
 const INBOUND_FIELDS = [
 	"connection_type", "tls", "port", "ips", "fingerprint", "frag_len", "frag_int", "advanced_frag", "cipher_suites",
 	"tls_mask", "ech_config", "block_porn", "block_ads", "user_ipv6_enabled", "enable_direct", "user_socks5",
-	"user_proxy_iata", "ws_path", "ws_host", "sni", "address", "alpn", "pin_sha256", "verify_name", "sockopt", "dns_server", "bypass_ir",
+	"user_proxy_iata", "ws_path", "ws_host", "sni", "address", "alpn", "pin_sha256", "verify_name", "sockopt", "dns_server", "bypass_ir", "network", "xh_mode", "xh_extra", "path_rotate_min",
 ];
 const VALID_FINGERPRINTS = ["chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized", "unsafe"];
 // "*" = همه‌ی اینباندهای فعال، آرایه = فقط همون‌ها، خالی = هیچ‌کدوم
@@ -376,7 +376,12 @@ async function resolveInboundForConn(env, user, request) {
 	} catch (e) {}
 	if (!ib || ib.is_active === 0) return { eff: user, ibId, denied: true };
 	// پیشوند مسیر باید همون Path اینباند باشه (یا پیشوند قدیمیِ /stream/x برای لینک‌های ساب‌های قبلی)
-	if (pp && !(pp.prefix === normPrefix(ib.ws_path) || /^\/stream\/[^\/]+$/.test(pp.prefix))) return { eff: user, ibId, denied: true };
+	if (pp) {
+		const okPrefix = pp.prefix === normPrefix(ib.ws_path)
+			|| /^\/stream\/[^\/]+$/.test(pp.prefix)
+			|| (ib.ws_path_prev && pp.prefix === normPrefix(ib.ws_path_prev) && Date.now() - (ib.path_rotated_at || 0) < 12 * 3600 * 1000);
+		if (!okPrefix) return { eff: user, ibId, denied: true };
+	}
 	if (user.inbound_ids !== null && user.inbound_ids !== undefined && !userHasInboundIds(user.inbound_ids, ibId)) {
 		return { eff: user, ibId, denied: true };
 	}
@@ -532,6 +537,29 @@ function normalizeInboundBody(b) {
 		if (toks.some((t) => !/^[0-9a-f]{64}$/.test(t))) return bad("Pinned Peer Cert: هر هش باید ۶۴ رقم hex باشه (چندتا با کاما جدا کن؛ فرمت دوره‌دار AA:BB:... هم قبوله)");
 		v.pin_sha256 = toks.length ? Array.from(new Set(toks)).join(",") : null;
 	}
+	if (b.network !== undefined) {
+		const x = String(b.network || "ws").toLowerCase();
+		if (!["ws", "xhttp"].includes(x)) return bad("Transmission فقط ws یا xhttp می‌تونه باشه");
+		v.network = x;
+	}
+	if (b.xh_mode !== undefined) {
+		const x = String(b.xh_mode || "stream-one");
+		if (!["auto", "packet-up", "stream-up", "stream-one"].includes(x)) return bad("XHTTP mode نامعتبره");
+		v.xh_mode = x;
+	}
+	if (b.xh_extra !== undefined) {
+		let o = b.xh_extra;
+		if (typeof o === "string") { try { o = JSON.parse(o); } catch (e) { o = null; } }
+		if (!o || typeof o !== "object") v.xh_extra = null;
+		else {
+			const rng = (x) => { x = String(x === undefined || x === null ? "" : x).trim(); return /^\d{1,9}(-\d{1,9})?$/.test(x) ? x : ""; };
+			const o2 = { scMaxEachPostBytes: rng(o.scMaxEachPostBytes), scMinPostsIntervalMs: rng(o.scMinPostsIntervalMs), xPaddingBytes: rng(o.xPaddingBytes), noSSEHeader: o.noSSEHeader ? 1 : 0, noGRPCHeader: o.noGRPCHeader ? 1 : 0, obfs: o.obfs ? 1 : 0, xmux: {} };
+			const xm = o.xmux && typeof o.xmux === "object" ? o.xmux : {};
+			for (const k of ["maxConcurrency", "maxConnections", "cMaxReuseTimes", "hMaxRequestTimes", "hMaxReusableSecs", "hKeepAlivePeriod"]) o2.xmux[k] = rng(xm[k]);
+			v.xh_extra = JSON.stringify(o2);
+		}
+	}
+	if (b.path_rotate_min !== undefined) v.path_rotate_min = Math.min(5256000, Math.max(0, parseInt(b.path_rotate_min, 10) || 0));
 	if (b.dns_server !== undefined) {
 		const x = String(b.dns_server === null ? "" : b.dns_server).trim();
 		if (x && !/^(?:(?:https|tls|udp|tcp):\/\/)?[A-Za-z0-9.:\/_?=&%\[\]-]{3,200}$/.test(x)) return bad("آدرس DNS نامعتبره (IP یا آدرس DoH مثل https://dns.google/dns-query)");
@@ -616,9 +644,27 @@ async function checkAutoResets(env, ctx) {
 	} catch (e) {}
 }
 let localLastIpRotateCheck = 0;
+async function rotateInboundPaths(env) {
+	const now = Date.now();
+	const { results } = await env.DB.prepare("SELECT id, ws_path, path_rotate_min, path_rotated_at FROM inbounds WHERE is_active = 1 AND path_rotate_min > 0 AND ws_path IS NOT NULL AND ws_path != ''").all();
+	let changed = false;
+	for (const r of results || []) {
+		const last = r.path_rotated_at || 0;
+		if (last === 0) {
+			await env.DB.prepare("UPDATE inbounds SET path_rotated_at = ? WHERE id = ?").bind(now, r.id).run();
+			continue;
+		}
+		if (now - last < r.path_rotate_min * 60000) continue;
+		const np = "/" + Array.from(crypto.getRandomValues(new Uint8Array(4))).map((x) => x.toString(16).padStart(2, "0")).join("");
+		await env.DB.prepare("UPDATE inbounds SET ws_path_prev = ws_path, ws_path = ?, path_rotated_at = ? WHERE id = ?").bind(np, now, r.id).run();
+		changed = true;
+	}
+	if (changed) INBOUND_CACHE.clear();
+}
 async function checkAutoRotates(env, ctx) {
 	const now = Date.now();
 	if (now - localLastIpRotateCheck < 60000) return;
+	try { await rotateInboundPaths(env); } catch (e) {}
 	try {
 		const cache = caches.default;
 		const cacheReq = new Request("https://internal.alis/auto_rotate");
@@ -709,6 +755,9 @@ export default {
 			const url = new URL(request.url);
 			if (Router.isWebSocketUpgrade(request)) {
 				return await Router.handleWebSocket(request, env, ctx);
+			}
+			if (isXhttpPost(request, url)) {
+				return await handleXhttpPost(request, env, ctx);
 			}
 			if (Router.isSubscriptionPath(url.pathname)) {
 				return await Router.handleSubscription(url, env, request);
@@ -880,6 +929,9 @@ const Router = {
 				path_key: user.path_key || null,
 				sub_token: user.sub_token || null,
 				limit_gb: user.limit_gb,
+				daily_on: user.daily_on || 0,
+				daily_limit_gb: user.daily_limit_gb,
+				...dailyInfo(user),
 				expiry_days: user.expiry_days,
 				used_gb: (user.used_gb || 0) + ((GLOBAL_TRAFFIC_CACHE.get(user.username) || 0) / (1024 * 1024 * 1024)),
 				limit_req: user.limit_req,
@@ -1467,6 +1519,8 @@ const Router = {
 						const after = parseAssignedInbounds(nv);
 						if (cur.inbound_ids !== null && cur.inbound_ids !== undefined && after !== "*" && (before === "*" || before.some((x) => !after.includes(x)))) revoke = true;
 					}
+					const df = dailyFields(body);
+					for (const k of Object.keys(df)) set(k, df[k]);
 					if (sets.length === 0) return J({ success: true });
 					await env.DB.prepare("UPDATE users SET " + sets.join(", ") + " WHERE username = ?").bind(...vals, username).run();
 					USER_ROW_CACHE.clear();
@@ -1500,6 +1554,7 @@ const Router = {
 							const a = parseAssignedInbounds(user.inbound_ids);
 							return {
 								...user,
+								...dailyInfo(user),
 								used_gb: (user.used_gb || 0) + ((GLOBAL_TRAFFIC_CACHE.get(user.username) || 0) / (1024 * 1024 * 1024)),
 								used_req: (user.used_req || 0) + (USER_REQ_CACHE.get(user.username) || 0),
 								is_online: currentOnlineCount > 0 ? 1 : 0,
@@ -1589,6 +1644,9 @@ const Router = {
 								!isNaN(usedGb) ? usedGb : 0, !isNaN(usedReq) ? usedReq : 0, b.created_at || new Date().toISOString(), isActive, b.start_on_first_connect ? 1 : 0,
 								numOrNull(b.auto_reset_vol_days, true) || 0, numOrNull(b.auto_reset_req_days, true) || 0, todayUtc, todayUtc, inboundIds, numOrNull(b.max_inbounds, true) || 0, String(b.note || "").slice(0, 300) || null, String(b.group_name || "").trim().slice(0, 60) || null, numOrNull(b.hwid_limit, true) || 0, b.auto_renew ? 1 : 0, (/^[A-Za-z0-9.-]{1,253}$/.test(String(b.host_override || "").trim()) ? String(b.host_override).trim() : null), finalSub)
 							.run();
+						const df = Object.assign({ daily_on: 1, daily_limit_gb: 7.6, daily_window_h: 24, daily_reset_min: 225, daily_tz: 210 }, dailyFields(b));
+						const dk = Object.keys(df);
+						await env.DB.prepare("UPDATE users SET " + dk.map((k) => k + " = ?").join(", ") + " WHERE username = ?").bind(...dk.map((k) => df[k]), username).run();
 						return J({ success: true });
 					} catch (err) {
 						return J({ error: err.message }, 500);
@@ -1606,7 +1664,7 @@ const INBOUNDS_TABLE_SQL = "CREATE TABLE IF NOT EXISTS inbounds (id INTEGER PRIM
 // کاربرهای قدیمی (که تنظیمات اتصال رو روی خودشون داشتن) بر اساس تنظیمات مشابه گروه‌بندی می‌شن و برای هر گروه یه اینباند ساخته می‌شه.
 // لینک‌های قدیمی کاربرها (بدون /ib) همچنان با تنظیمات خودشون کار می‌کنن.
 async function ensureInboundColumns(db) {
-	const cols = [["ws_path", "TEXT"], ["ws_host", "TEXT"], ["sni", "TEXT"], ["address", "TEXT"], ["alpn", "TEXT"], ["pin_sha256", "TEXT"], ["verify_name", "TEXT"], ["sockopt", "TEXT"], ["exclude_sub", "INTEGER DEFAULT 0"], ["dns_server", "TEXT"], ["bypass_ir", "INTEGER DEFAULT 0"]];
+	const cols = [["ws_path", "TEXT"], ["ws_host", "TEXT"], ["sni", "TEXT"], ["address", "TEXT"], ["alpn", "TEXT"], ["pin_sha256", "TEXT"], ["verify_name", "TEXT"], ["sockopt", "TEXT"], ["exclude_sub", "INTEGER DEFAULT 0"], ["dns_server", "TEXT"], ["bypass_ir", "INTEGER DEFAULT 0"], ["network", "TEXT DEFAULT 'ws'"], ["xh_mode", "TEXT"], ["xh_extra", "TEXT"], ["path_rotate_min", "INTEGER DEFAULT 0"], ["path_rotated_at", "INTEGER DEFAULT 0"], ["ws_path_prev", "TEXT"]];
 	const r = await db.prepare("PRAGMA table_info(inbounds)").all();
 	const have = new Set(((r && r.results) || []).map((x) => x.name));
 	for (const [n, d] of cols) {
@@ -1656,7 +1714,7 @@ async function groupLegacyUsersIntoInbounds(db) {
 let schemaEnsured = false;
 let schemaPromise = null;
 let schemaStartedAt = 0;
-const SCHEMA_VERSION = "7";
+const SCHEMA_VERSION = "9";
 let cachedPanelPassword = null;
 const DbService = {
 	async ensureSchema(db) {
@@ -1729,6 +1787,13 @@ const DbService = {
 					{ name: "hwid_limit", def: "INTEGER DEFAULT 0" },
 					{ name: "auto_renew", def: "INTEGER DEFAULT 0" },
 					{ name: "host_override", def: "TEXT DEFAULT NULL" },
+					{ name: "daily_on", def: "INTEGER DEFAULT 0" },
+					{ name: "daily_limit_gb", def: "REAL DEFAULT 7.6" },
+					{ name: "daily_window_h", def: "INTEGER DEFAULT 24" },
+					{ name: "daily_reset_min", def: "INTEGER DEFAULT 225" },
+					{ name: "daily_tz", def: "INTEGER DEFAULT 210" },
+					{ name: "daily_window_start", def: "INTEGER DEFAULT 0" },
+					{ name: "daily_base_gb", def: "REAL DEFAULT 0" },
 				];
 				const stmts = [];
 				for (const col of colsToAdd) {
@@ -1955,6 +2020,82 @@ function parseSockopt(eff) {
 		return null;
 	}
 }
+// ===== سهمیه‌ی روزانه =====
+function dailyWindow(u, now) {
+	const tz = Number.isFinite(Number(u.daily_tz)) && u.daily_tz !== null ? Number(u.daily_tz) : 210;
+	const resetMin = u.daily_reset_min === null || u.daily_reset_min === undefined ? 225 : Number(u.daily_reset_min);
+	const w = Math.min(24, Math.max(1, Number(u.daily_window_h) || 24)) * 3600000;
+	const local = now + tz * 60000;
+	let anchor = Math.floor(local / 86400000) * 86400000 + resetMin * 60000;
+	if (anchor > local) anchor -= 86400000;
+	const start = anchor + Math.floor((local - anchor) / w) * w;
+	const end = Math.min(start + w, anchor + 86400000);
+	return { start: start - tz * 60000, end: end - tz * 60000 };
+}
+function dailyTotalGb(u) {
+	return (Number(u.lifetime_used_gb) || 0) + (GLOBAL_TRAFFIC_CACHE.get(u.username) || 0) / 1073741824;
+}
+function dailyInfo(u) {
+	const win = dailyWindow(u, Date.now());
+	const used = Number(u.daily_window_start) === win.start ? Math.max(0, dailyTotalGb(u) - (Number(u.daily_base_gb) || 0)) : 0;
+	return { daily_used_gb: used, daily_start: win.start, daily_resets_at: win.end };
+}
+async function dailyExceeded(env, u) {
+	if (!u || u.daily_on !== 1 || !(u.daily_limit_gb > 0)) return false;
+	try {
+		const win = dailyWindow(u, Date.now());
+		let row = u;
+		if (Number(u.daily_window_start) !== win.start) {
+			await env.DB.prepare("UPDATE users SET daily_window_start = ?, daily_base_gb = COALESCE(lifetime_used_gb, 0) + ? WHERE username = ? AND COALESCE(daily_window_start, 0) != ?")
+				.bind(win.start, (GLOBAL_TRAFFIC_CACHE.get(u.username) || 0) / 1073741824, u.username, win.start).run();
+			row = await env.DB.prepare("SELECT username, lifetime_used_gb, daily_base_gb, daily_window_start FROM users WHERE username = ?").bind(u.username).first();
+			if (!row) return false;
+		}
+		return dailyTotalGb(row) - (Number(row.daily_base_gb) || 0) >= u.daily_limit_gb;
+	} catch (e) {
+		return false;
+	}
+}
+function dailyFields(b) {
+	const out = {};
+	const num = (v, min, max, int) => { const n = int ? parseInt(v, 10) : parseFloat(v); return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : null; };
+	if (b.daily_on !== undefined) out.daily_on = b.daily_on ? 1 : 0;
+	const map = { daily_limit_gb: [0.01, 1000000, false], daily_window_h: [1, 24, true], daily_reset_min: [0, 1439, true], daily_tz: [-840, 840, true] };
+	for (const k of Object.keys(map)) {
+		if (b[k] === undefined) continue;
+		const n = num(b[k], map[k][0], map[k][1], map[k][2]);
+		if (n !== null) out[k] = n;
+	}
+	return out;
+}
+function xhttpLink(user, eff, o) {
+	let x = {};
+	try { x = eff.xh_extra ? JSON.parse(eff.xh_extra) : {}; } catch (e) {}
+	const xm = x.xmux || {};
+	const num = (v, d) => (v === undefined || v === "" ? d : /^\d+$/.test(v) ? Number(v) : v);
+	const conns = num(xm.maxConnections, 16);
+	const extra = {
+		mode: "stream-one",
+		scMaxEachPostBytes: x.scMaxEachPostBytes || "200000-300000",
+		scMinPostsIntervalMs: x.scMinPostsIntervalMs || "10",
+		xPaddingBytes: x.xPaddingBytes || "100-1000",
+		xmux: {
+			cMaxReuseTimes: num(xm.cMaxReuseTimes, 0),
+			hKeepAlivePeriod: num(xm.hKeepAlivePeriod, 0),
+			hMaxRequestTimes: xm.hMaxRequestTimes || "6-10",
+			hMaxReusableSecs: xm.hMaxReusableSecs || "300-600",
+			maxConcurrency: conns ? "" : num(xm.maxConcurrency, ""),
+			maxConnections: conns,
+		},
+	};
+	if (x.noSSEHeader) extra.noSSEHeader = true;
+	if (x.noGRPCHeader) extra.noGRPCHeader = true;
+	if (x.obfs === 1) {
+		const meta = getXhttpPaddingMeta(user.uuid);
+		Object.assign(extra, { xPaddingObfsMode: true, xPaddingMethod: "tokenish", xPaddingPlacement: "queryInHeader", xPaddingHeader: meta.header, xPaddingKey: meta.key });
+	}
+	return "vl" + "ess://" + user.uuid + "@" + o.ip + ":" + o.portStr + "?mode=stream-one&path=" + o.path + "&security=" + o.tlsVal + "&encryption=none&host=" + o.hostHdr + "&fp=" + o.fp + "&type=xhttp&sni=" + o.sniVal + o.frag + "&extra=" + encodeURIComponent(JSON.stringify(extra)) + "#" + encodeURIComponent(o.remark);
+}
 const SubscriptionService = {
 	// همه‌ی لینک‌های یک اینباند برای یک کاربر (vless / trojan)
 	async buildLinks(user, ib, host, globalIata) {
@@ -1994,6 +2135,10 @@ const SubscriptionService = {
 						if (eff.alpn) userFrag += "&alpn=" + encodeURIComponent(eff.alpn);
 						if (eff.pin_sha256) userFrag += "&pcs=" + encodeURIComponent(String(eff.pin_sha256).replace(/\s+/g, ""));
 						if (eff.verify_name) userFrag += "&vcn=" + encodeURIComponent(eff.verify_name);
+					}
+					if (eff.network === "xhttp") {
+						if (protoFlags.vless) links.push(xhttpLink(user, eff, { ip, portStr, tlsVal, hostHdr, sniVal, fp, path: currentDynPath, frag: userFrag, remark }));
+						continue;
 					}
 					if (protoFlags.vless) links.push("vl" + "e" + "ss://" + user.uuid + "@" + ip + ":" + portStr + "?path=" + currentDynPath + "&security=" + tlsVal + "&encryption=none&insecure=0&host=" + hostHdr + "&fp=" + fp + "&type=ws&allowInsecure=0&sni=" + sniVal + userFrag + "#" + encodeURIComponent(remark));
 					if (protoFlags.trojan) links.push("trojan://" + encodeURIComponent(trojanPass) + "@" + ip + ":" + portStr + "?security=" + tlsVal + "&type=ws&host=" + hostHdr + "&path=" + currentDynPath + "&sni=" + sniVal + "&fp=" + fp + userFrag + "#" + encodeURIComponent(remark + " (Trojan)"));
@@ -2047,6 +2192,7 @@ const SubscriptionService = {
 			if (eff.bypass_ir === 1) bypassIr = true;
 			if (eff.block_porn === 1) blockPorn = true;
 			if (eff.block_ads === 1) blockAds = true;
+			if (eff.network === "xhttp") continue;
 			const { ips, ports } = inboundIpsPorts(eff, host);
 			const fp = eff.fingerprint || "unsafe";
 			const safeFp = fp === "unsafe" ? "chrome" : fp;
@@ -2197,7 +2343,99 @@ function getSelectedUserProxy(userSocks5, request) {
 	const selected = proxyList[idx] || proxyList[0];
 	return typeof selected === "object" ? selected.proxy || "" : String(selected || "");
 }
-async function handlevIees(env, storedData = null, ctx = null, request = null) {
+// ================= XHTTP (حالت stream-one) =================
+// آپلود و دانلود توی «یک» درخواست POST با بدنه‌ی استریم انجام می‌شه، پس بدون Durable Object روی ورکر کار می‌کنه.
+// یه سوکت مجازی شبیه WebSocket می‌سازیم تا همون موتور اتصال (احراز، محدودیت‌ها، ترافیک، IPv6، پروکسی زنجیره‌ای) بدون تغییر استفاده بشه.
+// packet-up و stream-up نیاز به نشست مشترک بین چند درخواست دارن و روی ورکر ساده قابل اجرا نیستن.
+class XhttpVirtualSocket {
+	constructor() {
+		this.readyState = 1;
+		this.binaryType = "arraybuffer";
+		this._l = { message: [], close: [], error: [] };
+		this._ctrl = null;
+		this.readable = new ReadableStream({
+			start: (c) => { this._ctrl = c; },
+			cancel: () => { this._finish(); },
+		});
+	}
+	accept() {}
+	addEventListener(t, f) { (this._l[t] = this._l[t] || []).push(f); }
+	send(d) {
+		if (this.readyState !== 1 || !this._ctrl) return;
+		try {
+			const u8 = d instanceof Uint8Array ? d : d instanceof ArrayBuffer ? new Uint8Array(d) : ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength) : new TextEncoder().encode(String(d));
+			if (u8.byteLength) this._ctrl.enqueue(u8);
+		} catch (e) {}
+	}
+	emit(t, ev) { for (const f of this._l[t] || []) { try { f(ev); } catch (e) {} } }
+	_finish() {
+		if (this.readyState === 3) return;
+		this.readyState = 3;
+		this.emit("close", {});
+	}
+	close() {
+		if (this.readyState === 3) return;
+		try { this._ctrl && this._ctrl.close(); } catch (e) {}
+		this._finish();
+	}
+}
+function getXhttpPaddingMeta(uuidStr) {
+	const u = String(uuidStr || "");
+	return { header: u.slice(1, 7) || "x-alis", key: "_" + (u.slice(25, 31) || "pad001") };
+}
+function randomPadding(n) {
+	const cs = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+	const a = crypto.getRandomValues(new Uint8Array(n));
+	let o = "";
+	for (let i = 0; i < n; i++) o += cs[a[i] % cs.length];
+	return o;
+}
+// فقط ساختار مسیر (کلید کاربر + شناسه‌ی اینباند) و سالم‌بودن کاربر/اینباند توسط خود موتور اتصال بررسی می‌شه
+function isXhttpPost(request, url) {
+	if (request.method !== "POST" || url.pathname.startsWith("/api/")) return false;
+	return parseConnPath(url.pathname).ibId > 0;
+}
+async function handleXhttpPost(request, env, ctx) {
+	let proxyIP = "";
+	try {
+		const nowPx = Date.now();
+		if (nowPx - PROXY_IP_CACHE.t < 20000) proxyIP = PROXY_IP_CACHE.v;
+		else {
+			const proxyRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'proxy_ip'").first();
+			proxyIP = proxyRow && proxyRow.value ? proxyRow.value : "";
+			PROXY_IP_CACHE = { t: nowPx, v: proxyIP, p: null };
+		}
+	} catch (e) {}
+	const sock = new XhttpVirtualSocket();
+	const early = await handlevIees(env, { proxy_ip: proxyIP }, ctx, request, sock);
+	if (early) return early;
+	(async () => {
+		try {
+			const reader = request.body ? request.body.getReader() : null;
+			if (reader) {
+				for (;;) {
+					const { value, done } = await reader.read();
+					if (done) break;
+					if (value && value.byteLength) sock.emit("message", { data: value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength) });
+				}
+			}
+		} catch (e) {}
+		sock.close();
+	})();
+	const headers = { "X-Accel-Buffering": "no", "Cache-Control": "no-store", "Content-Type": "application/octet-stream" };
+	try {
+		const pm = parseConnPath(new URL(request.url).pathname);
+		const row = pm.userKey ? await env.DB.prepare("SELECT uuid FROM users WHERE lower(path_key) = ? OR uuid LIKE ?").bind(pm.userKey, "%-" + pm.userKey).first() : null;
+		if (row && row.uuid) {
+			const meta = getXhttpPaddingMeta(row.uuid);
+			const u = new URL("https://x.invalid/");
+			u.searchParams.set(meta.key, randomPadding(100 + Math.floor(Math.random() * 901)));
+			headers[meta.header] = u.toString();
+		}
+	} catch (e) {}
+	return new Response(sock.readable, { status: 200, headers });
+}
+async function handlevIees(env, storedData = null, ctx = null, request = null, injectedSock = null) {
 	// اگه تعداد کانکشن هم‌زمان روی این ایزوله از سقف رد بشه، کانکشن جدید رو رد می‌کنیم تا حافظه پر نشه.
 	if (CURRENT_ISOLATE_CONNECTIONS >= MAX_ISOLATE_CONNECTIONS) {
 		return new Response(null, { status: 503 });
@@ -2218,8 +2456,12 @@ async function handlevIees(env, storedData = null, ctx = null, request = null) {
 			}
 		}
 	}
-	const socketPair = new WebSocketPair();
-	const [clientSock, serverSock] = Object.values(socketPair);
+	let clientSock = null;
+	let serverSock = injectedSock;
+	if (!serverSock) {
+		const socketPair = new WebSocketPair();
+		[clientSock, serverSock] = Object.values(socketPair);
+	}
 	serverSock.accept();
 	serverSock.binaryType = "arraybuffer";
 	CURRENT_ISOLATE_CONNECTIONS++;
@@ -2361,7 +2603,7 @@ async function handlevIees(env, storedData = null, ctx = null, request = null) {
 				// قبلاً هر ۲۰ ثانیه برای هر آی‌پیِ هر کاربر یه SELECT+UPDATE؛ الان هر ۲ دقیقه (ضربان keep-alive همچنان هر ~۲۰ ثانیه‌ست)
 				if (nowTime - lastCheck >= 120000) {
 					GLOBAL_HB_CHECK.set(hbKey, nowTime);
-					const user = await d1Retry(() => env.DB.prepare("SELECT is_active, limit_gb, used_gb, limit_req, used_req, expiry_days, created_at, first_connection_time, ip_limit, active_ips FROM users WHERE uuid = ?").bind(validUUID).first(), 2);
+					const user = await d1Retry(() => env.DB.prepare("SELECT * FROM users WHERE uuid = ?").bind(validUUID).first(), 2);
 					let isExpired = false;
 					let isIpLimitExpired = false;
 					let updatedActiveIps = null;
@@ -2421,6 +2663,11 @@ async function handlevIees(env, storedData = null, ctx = null, request = null) {
 							}
 							if (hasChanges || isIpLimitExpired) updatedActiveIps = JSON.stringify(activeIps);
 						}
+					}
+					if (!isExpired && (await dailyExceeded(env, user))) {
+						clearTimeout(heartbeat);
+						closeSocketQuietly(serverSock);
+						return;
 					}
 					if (isExpired) {
 						await env.DB.prepare("UPDATE users SET is_active = 0, last_active = 0 WHERE uuid = ?").bind(validUUID).run();
@@ -2635,6 +2882,10 @@ async function handlevIees(env, storedData = null, ctx = null, request = null) {
 				return;
 			}
 			if (user.is_active === 0) {
+				serverSock.close();
+				return;
+			}
+			if (await dailyExceeded(env, user)) {
 				serverSock.close();
 				return;
 			}
@@ -2915,6 +3166,10 @@ async function handlevIees(env, storedData = null, ctx = null, request = null) {
 			serverSock.close();
 			return;
 		}
+		if (await dailyExceeded(env, user)) {
+			serverSock.close();
+			return;
+		}
 		if (user.limit_gb && (user.used_gb || 0) + ((GLOBAL_TRAFFIC_CACHE.get(user.username) || 0) / (1024 * 1024 * 1024)) >= user.limit_gb) {
 			serverSock.close();
 			return;
@@ -3063,6 +3318,7 @@ async function handlevIees(env, storedData = null, ctx = null, request = null) {
 	serverSock.addEventListener("error", (err) => {
 		handleWsError(err);
 	});
+	if (injectedSock) return null;
 	return new Response(null, { status: 101, webSocket: clientSock });
 }
 let CF_USAGE_CACHE = null;
@@ -4749,7 +5005,7 @@ const HTML_TEMPLATES = {
 			<div class="flex flex-row flex-wrap justify-center items-center gap-3 w-full md:w-auto">
 				<h1 class="text-lg font-bold flex items-center gap-2" dir="ltr">
 					<svg viewBox="0 0 64 64" width="26" height="26" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="display:inline-block;vertical-align:middle"><defs><linearGradient id="alg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#22d3ee"/><stop offset=".55" stop-color="#6366f1"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#alg)"/><path d="M20 47 L32 17 L44 47" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><path d="M25.5 37 H38.5" stroke="#fff" stroke-width="5" stroke-linecap="round"/><circle cx="32" cy="12.5" r="3.5" fill="#fff" opacity=".92"/></svg> A L I S
-					<span id="panel-version" class="text-xs px-2 py-0.5 font-semibold bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-400 rounded-full">v4.0.1</span>
+					<span id="panel-version" class="text-xs px-2 py-0.5 font-semibold bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-400 rounded-full">v4.1.0</span>
 				</h1>
 				
 			</div>
@@ -8018,7 +8274,7 @@ async function testUserSocksProxy() {
 				window.location.reload();
 			}
 		}
-const CURRENT_VERSION = '4.0.1';
+const CURRENT_VERSION = '4.1.0';
 
 		
 		
@@ -8293,6 +8549,226 @@ function alisResetTheme() {
 	try { localStorage.removeItem('alis_theme'); localStorage.removeItem('alis_font'); localStorage.removeItem('alis_fs'); } catch (e) {}
 	alisSyncThemeUI();
 }
+</script>
+<script>
+(function () {
+  function byId(i) { return document.getElementById(i); }
+  function make(html) { var d = document.createElement('div'); d.innerHTML = html; return d.firstChild; }
+  var css = document.createElement('style');
+  css.textContent = [
+    '.ax-ov,.ax-ov *,.ax-card,.ax-card *{box-sizing:border-box}',
+    '.ax-ov{position:fixed;inset:0;z-index:9000;background:rgba(0,0,0,.7);display:flex;align-items:center;justify-content:center;padding:14px;direction:rtl}',
+    '.ax-bx{background:#111827;color:#f3f4f6;border:1px solid #334155;border-radius:20px;width:100%;max-width:440px;max-height:85vh;overflow:auto;padding:16px;box-shadow:0 20px 60px rgba(0,0,0,.6)}',
+    '.ax-card{border:1px solid #33415588;border-radius:14px;padding:12px;margin:10px 0;font-size:12px;font-weight:700}',
+    '.ax-in{width:100%;background:#0f172a;color:#f3f4f6;border:1px solid #334155;border-radius:10px;padding:8px;margin-top:4px;font-family:monospace}',
+    '.ax-row{display:flex;gap:8px;align-items:center;justify-content:space-between;margin:6px 0}',
+    '.ax-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}',
+    '.ax-btn{border:0;border-radius:12px;padding:10px 14px;font-weight:900;background:linear-gradient(135deg,#22c55e,#0ea5e9);color:#fff;cursor:pointer}',
+    '.ax-ghost{border:1px solid #475569;background:transparent;color:inherit;border-radius:12px;padding:8px 12px;font-weight:700;cursor:pointer}',
+    '.ax-opt{display:flex;justify-content:space-between;width:100%;text-align:right;border:1px solid #334155;background:#0f172a;color:#f3f4f6;border-radius:14px;padding:13px;margin:7px 0;font-weight:700;cursor:pointer}',
+    '.ax-opt.on{border-color:#22c55e;background:#064e3b}',
+    '.ax-fab{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(16px + env(safe-area-inset-bottom,0px));z-index:40;width:62px;height:62px;border-radius:50%;font-size:34px;line-height:1;box-shadow:0 8px 30px rgba(14,165,233,.55)}'
+  ].join('');
+  document.head.appendChild(css);
+
+  function overlay(inner) {
+    var o = make('<div class="ax-ov"><div class="ax-bx">' + inner + '</div></div>');
+    o.addEventListener('click', function (e) { if (e.target === o) o.remove(); });
+    document.body.appendChild(o);
+    return o;
+  }
+
+  /* ---- برگه‌ی انتخاب به‌جای select ---- */
+  function picker(sel) {
+    if (sel.disabled) return;
+    var o = overlay('<div class="ax-row"><b>انتخاب کن</b><button type="button" class="ax-ghost" data-x>✕</button></div><input class="ax-in" placeholder="جستجو..." data-q><div data-l></div>');
+    var q = o.querySelector('[data-q]'), l = o.querySelector('[data-l]');
+    if (sel.options.length <= 8) q.style.display = 'none';
+    function draw() {
+      l.innerHTML = '';
+      Array.prototype.forEach.call(sel.options, function (op) {
+        if (op.disabled || op.text.toLowerCase().indexOf(q.value.toLowerCase()) === -1) return;
+        var b = make('<button type="button" class="ax-opt"><span></span><span></span></button>');
+        b.firstChild.textContent = op.text;
+        if (op.value === sel.value) { b.className += ' on'; b.lastChild.textContent = '✓'; }
+        b.onclick = function () {
+          sel.value = op.value;
+          sel.dispatchEvent(new Event('input', { bubbles: true }));
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+          o.remove();
+        };
+        l.appendChild(b);
+      });
+    }
+    q.oninput = draw;
+    o.querySelector('[data-x]').onclick = function () { o.remove(); };
+    draw();
+  }
+  var tx = 0, ty = 0;
+  function selOf(e) { return e.target && e.target.closest ? e.target.closest('select') : null; }
+  document.addEventListener('touchstart', function (e) { tx = e.touches[0].clientX; ty = e.touches[0].clientY; }, { capture: true, passive: true });
+  document.addEventListener('touchend', function (e) {
+    var s = selOf(e), t = e.changedTouches[0];
+    if (!s || Math.abs(t.clientX - tx) + Math.abs(t.clientY - ty) > 12) return;
+    e.preventDefault(); picker(s);
+  }, { capture: true, passive: false });
+  document.addEventListener('mousedown', function (e) { var s = selOf(e); if (s) { e.preventDefault(); picker(s); } }, true);
+  document.addEventListener('keydown', function (e) { var s = selOf(e); if (s && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); picker(s); } }, true);
+
+  /* ---- Transmission + چرخش Path ---- */
+  var XF = [['scMaxEachPostBytes', 'Max Upload Size', '200000-300000'], ['scMinPostsIntervalMs', 'Min Upload Interval', '10'], ['xPaddingBytes', 'Padding Bytes', '100-1000']];
+  var XM = [['maxConcurrency', 'maxConcurrency', ''], ['maxConnections', 'maxConnections', '16'], ['cMaxReuseTimes', 'cMaxReuseTimes', '0'], ['hMaxRequestTimes', 'hMaxRequestTimes', '6-10'], ['hMaxReusableSecs', 'hMaxReusableSecs', '300-600'], ['hKeepAlivePeriod', 'hKeepAlivePeriod', '0']];
+  function field(f) { return '<label>' + f[1] + '<input class="ax-in" dir="ltr" id="ax-x-' + f[0] + '" placeholder="' + f[2] + '"></label>'; }
+  var path = byId('input-ws-path');
+  if (path) {
+    path.parentElement.insertAdjacentElement('afterend', make(
+      '<div style="grid-column:1/-1">' +
+      '<div class="ax-card"><div class="ax-row"><span>🔁 تعویض خودکار Path</span><input type="checkbox" id="ax-rot"></div><div class="ax-row">هر <input type="number" min="1" id="ax-rot-n" class="ax-in" value="24" style="width:90px"><select id="ax-rot-u" class="ax-in" style="width:110px"><option value="60">ساعت</option><option value="1440">روز</option></select> یک‌بار</div><div style="opacity:.7">بعد از هر تعویض، کلاینت باید ساب رو آپدیت کنه (Path قبلی ۱۲ ساعت قبوله).</div></div>' +
+      '<div class="ax-card">Transmission<select id="ax-net" class="ax-in"><option value="ws">WebSocket</option><option value="xhttp">XHTTP</option></select>' +
+      '<div id="ax-xbox">Mode<select id="ax-mode" class="ax-in"><option value="stream-one">stream-one</option><option value="auto" disabled>auto (روی ورکر اجرا نمی‌شه)</option><option value="packet-up" disabled>packet-up (روی ورکر اجرا نمی‌شه)</option><option value="stream-up" disabled>stream-up (روی ورکر اجرا نمی‌شه)</option></select>' +
+      XF.map(field).join('') + '<div style="margin-top:8px">XMUX</div><div class="ax-grid">' + XM.map(field).join('') + '</div>' +
+      '<label class="ax-row">No SSE Header<input type="checkbox" id="ax-nosse"></label><label class="ax-row">No gRPC Header<input type="checkbox" id="ax-nogrpc"></label><label class="ax-row">Obfs padding<input type="checkbox" id="ax-obfs"></label></div></div></div>'));
+    byId('ax-net').onchange = function () { byId('ax-xbox').style.display = this.value === 'xhttp' ? '' : 'none'; };
+  }
+  function fillStream(ib) {
+    if (!byId('ax-net')) return;
+    var x = {};
+    try { x = ib && ib.xh_extra ? JSON.parse(ib.xh_extra) : {}; } catch (e) {}
+    byId('ax-net').value = (ib && ib.network) || 'ws';
+    byId('ax-net').onchange();
+    XF.forEach(function (f) { byId('ax-x-' + f[0]).value = x[f[0]] || f[2]; });
+    XM.forEach(function (f) { var v = (x.xmux || {})[f[0]]; byId('ax-x-' + f[0]).value = v === undefined ? f[2] : v; });
+    byId('ax-nosse').checked = !!x.noSSEHeader; byId('ax-nogrpc').checked = !!x.noGRPCHeader; byId('ax-obfs').checked = x.obfs === 1;
+    var m = (ib && ib.path_rotate_min) || 0, u = m && m % 1440 === 0 ? 1440 : 60;
+    byId('ax-rot').checked = m > 0; byId('ax-rot-u').value = String(u); byId('ax-rot-n').value = m ? Math.max(1, Math.round(m / u)) : 24;
+  }
+  function readStream(body) {
+    if (!byId('ax-net')) return;
+    var x = { xmux: {}, noSSEHeader: byId('ax-nosse').checked ? 1 : 0, noGRPCHeader: byId('ax-nogrpc').checked ? 1 : 0, obfs: byId('ax-obfs').checked ? 1 : 0 };
+    XF.forEach(function (f) { x[f[0]] = byId('ax-x-' + f[0]).value.trim(); });
+    XM.forEach(function (f) { x.xmux[f[0]] = byId('ax-x-' + f[0]).value.trim(); });
+    body.network = byId('ax-net').value; body.xh_mode = 'stream-one'; body.xh_extra = x;
+    body.path_rotate_min = byId('ax-rot').checked && body.ws_path ? (parseInt(byId('ax-rot-n').value, 10) || 24) * Number(byId('ax-rot-u').value) : 0;
+  }
+
+  /* ---- سهمیه‌ی روزانه ---- */
+  var resetMin = 225, formUser = null;
+  function two(n) { return (n < 10 ? '0' : '') + n; }
+  function dur(ms) { var s = Math.max(0, Math.floor(ms / 1000)); return two(Math.floor(s / 3600)) + ':' + two(Math.floor(s / 60) % 60) + ':' + two(s % 60); }
+  function clock() { return two(Math.floor(resetMin / 60)) + ':' + two(resetMin % 60); }
+  var lim = byId('um-limit');
+  if (lim) {
+    lim.parentElement.parentElement.insertAdjacentElement('afterend', make(
+      '<div class="ax-card" style="grid-column:1/-1"><label class="ax-row"><span>📅 محدودیت روزانه</span><input type="checkbox" id="ax-d-on"></label>' +
+      '<div class="ax-row"><span id="ax-d-timer" dir="rtl" style="opacity:.8"></span><button type="button" class="ax-ghost" id="ax-d-clock"></button></div>' +
+      '<div class="ax-grid"><label>حجم هر بازه (GB)<input type="number" step="any" min="0.01" id="ax-d-gb" class="ax-in"></label><label>مدت بازه (ساعت، تا ۲۴)<input type="number" min="1" max="24" id="ax-d-h" class="ax-in"></label></div></div>'));
+    byId('ax-d-clock').onclick = function () {
+      var o = overlay('<b>ساعت ریست روزانه</b><div class="ax-grid" style="margin:12px 0"><label>ساعت (۰ تا ۲۳)<input type="number" min="0" max="23" class="ax-in" data-h></label><label>دقیقه<input type="number" min="0" max="59" class="ax-in" data-m></label></div><button type="button" class="ax-btn" style="width:100%">ثبت</button>');
+      o.querySelector('[data-h]').value = Math.floor(resetMin / 60);
+      o.querySelector('[data-m]').value = resetMin % 60;
+      o.querySelector('.ax-btn').onclick = function () {
+        var h = Math.min(23, Math.max(0, parseInt(o.querySelector('[data-h]').value, 10) || 0));
+        var m = Math.min(59, Math.max(0, parseInt(o.querySelector('[data-m]').value, 10) || 0));
+        resetMin = h * 60 + m; byId('ax-d-clock').textContent = '⏰ ریست ' + clock(); o.remove();
+      };
+    };
+  }
+  function fillDaily(u) {
+    if (!byId('ax-d-on')) return;
+    formUser = u || null;
+    byId('ax-d-on').checked = u ? u.daily_on === 1 : true;
+    byId('ax-d-gb').value = (u && u.daily_limit_gb) || 7.6;
+    byId('ax-d-h').value = (u && u.daily_window_h) || 24;
+    resetMin = u && u.daily_reset_min !== null && u.daily_reset_min !== undefined ? u.daily_reset_min : 225;
+    byId('ax-d-clock').textContent = '⏰ ریست ' + clock();
+  }
+  function readDaily(body) {
+    if (!byId('ax-d-on')) return;
+    body.daily_on = byId('ax-d-on').checked ? 1 : 0;
+    body.daily_limit_gb = byId('ax-d-gb').value || 7.6;
+    body.daily_window_h = byId('ax-d-h').value || 24;
+    body.daily_reset_min = resetMin;
+    body.daily_tz = -new Date().getTimezoneOffset();
+  }
+  setInterval(function () {
+    var now = Date.now();
+    var t = byId('ax-d-timer');
+    if (t) t.textContent = formUser && formUser.daily_on === 1 && formUser.daily_resets_at > now ? 'گذشته ' + dur(now - formUser.daily_start) + ' | مانده ' + dur(formUser.daily_resets_at - now) : '';
+    Array.prototype.forEach.call(document.querySelectorAll('[data-ax-end]'), function (el) {
+      var end = Number(el.getAttribute('data-ax-end'));
+      el.textContent = end > now ? 'گذشته ' + dur(now - Number(el.getAttribute('data-ax-start'))) + ' | تا ریست ' + dur(end - now) : 'ریست شد؛ صفحه رو تازه کن';
+    });
+  }, 1000);
+
+  /* ---- اتصال به توابع پنل ---- */
+  var oReset = window.alisResetInboundExtra, oFill = window.alisFillInboundExtra, oUser = window.alisFillUserForm, oApi = window.alisApi, oCard = window.alisUserCard;
+  window.alisResetInboundExtra = function () { oReset(); fillStream(null); };
+  window.alisFillInboundExtra = function (ib) { oFill(ib); fillStream(ib); };
+  window.alisFillUserForm = function (u) { oUser(u); fillDaily(u); };
+  window.alisApi = function (url, method, body) {
+    var fromModal = body && (method === 'POST' || method === 'PUT') && !body.axQuick;
+    if (fromModal && url.indexOf('/api/inbounds') === 0 && body.name !== undefined) readStream(body);
+    if (fromModal && url.indexOf('/api/users') === 0 && body.username !== undefined) readDaily(body);
+    return oApi(url, method, body);
+  };
+  window.alisUserCard = function (r) {
+    var html = oCard(r), u = r.u;
+    if (u.daily_on !== 1) return html;
+    var used = u.daily_used_gb || 0, pct = Math.min(100, used / u.daily_limit_gb * 100);
+    var bar = '<div class="ax-card"><div class="ax-row"><span>📅 مصرف روزانه</span><span dir="ltr">' + used.toFixed(2) + ' / ' + u.daily_limit_gb + ' GB</span></div><div style="height:6px;background:#64748b44;border-radius:9px"><div style="height:6px;border-radius:9px;width:' + pct + '%;background:' + (pct >= 100 ? '#ef4444' : '#22c55e') + '"></div></div><div style="margin-top:6px;opacity:.7" data-ax-start="' + u.daily_start + '" data-ax-end="' + u.daily_resets_at + '"></div></div>';
+    return html.slice(0, -6) + bar + '</div>';
+  };
+
+  /* ---- ساخت سریع ---- */
+  function hostOf(line) {
+    var s = line.trim(), i = s.indexOf('://');
+    if (i !== -1) s = s.slice(i + 3);
+    s = s.split('/')[0].split(':')[0].toLowerCase();
+    return s.indexOf('.') > 0 && new RegExp('^[a-z0-9.-]+$').test(s) ? s : '';
+  }
+  var fab = make('<button type="button" class="ax-btn ax-fab" title="ساخت سریع">+</button>');
+  document.body.appendChild(fab);
+  fab.onclick = function () {
+    var o = overlay('<div class="ax-row"><b>⚡ ساخت سریع</b><button type="button" class="ax-ghost" data-x>✕</button></div><div style="font-size:12px;opacity:.8">هر خط یک دامنه. دامنه باید واقعاً به همین ورکر برسه.</div><textarea class="ax-in" dir="ltr" rows="6" data-d></textarea>' +
+      '<label class="ax-row">Transmission<select class="ax-in" style="width:140px" data-n><option value="ws">WebSocket</option><option value="xhttp">XHTTP</option></select></label>' +
+      '<label class="ax-row"><span>تعویض Path هر ۲۴ ساعت</span><input type="checkbox" data-r checked></label>' +
+      '<label class="ax-row"><span>محدودیت ۷.۶ گیگ روزانه (ریست ۰۳:۴۵)</span><input type="checkbox" data-q checked></label>' +
+      '<button type="button" class="ax-btn" style="width:100%" data-go>بساز</button><div data-s style="margin-top:10px;font-size:12px"></div>');
+    o.querySelector('[data-x]').onclick = function () { o.remove(); };
+    var go = o.querySelector('[data-go]'), st = o.querySelector('[data-s]');
+    go.onclick = async function () {
+      var seen = {};
+      var hosts = o.querySelector('[data-d]').value.split(new RegExp('[^A-Za-z0-9.:/_-]+')).map(hostOf).filter(function (h) { if (!h || seen[h]) return false; seen[h] = 1; return true; });
+      if (!hosts.length) { st.textContent = 'حداقل یک دامنه‌ی معتبر وارد کن.'; return; }
+      go.disabled = true;
+      await loadUsers(true);
+      var names = [], sort = (window.allInbounds || []).length;
+      for (var i = 0; i < hosts.length; i++) {
+        var h = hosts[i], name = await alisSuggestName('inbound');
+        st.textContent = 'ساخت اینباند ' + (i + 1) + ' از ' + hosts.length + ' ...';
+        var ok = await oApi('/api/inbounds', 'POST', {
+          axQuick: 1, name: name, protocols: ['vless'], port: '443', tls: 'on', address: h, ws_host: h, sni: h, ips: h,
+          ws_path: '/' + window.alisRandHex(4), fingerprint: 'random', alpn: 'h3,h2,http/1.1', user_ipv6_enabled: 1, enable_direct: 1,
+          network: o.querySelector('[data-n]').value, path_rotate_min: o.querySelector('[data-r]').checked ? 1440 : 0, sort_order: ++sort
+        });
+        if (ok) { names.push(name); window.allInbounds.push({ name: name }); }
+      }
+      await loadUsers(true);
+      var ids = (window.allInbounds || []).filter(function (x) { return names.indexOf(x.name) !== -1; }).map(function (x) { return x.id; });
+      if (!ids.length) { st.textContent = 'اینباندی ساخته نشد.'; go.disabled = false; return; }
+      var user = await alisSuggestName('user');
+      var made = await oApi('/api/users', 'POST', { axQuick: 1, username: user, inbound_ids: ids, daily_on: o.querySelector('[data-q]').checked ? 1 : 0, daily_tz: -new Date().getTimezoneOffset() });
+      if (!made) { st.textContent = 'اینباندها ساخته شدن ولی کاربر ساخته نشد.'; return; }
+      await loadUsers(true);
+      var link = getSubLink(user);
+      st.innerHTML = '<div></div><input class="ax-in" dir="ltr" readonly><button type="button" class="ax-btn" style="width:100%;margin-top:8px">📋 کپی لینک ساب</button>';
+      st.firstChild.textContent = '✅ ' + ids.length + ' اینباند و کاربر ' + user + ' ساخته شد.';
+      st.querySelector('input').value = link;
+      st.querySelector('button').onclick = function () { navigator.clipboard.writeText(link); this.textContent = 'کپی شد ✓'; };
+    };
+  };
+  if (typeof renderUsers === 'function') renderUsers();
+})();
 </script>
 	${COMMON_WAVES_SCRIPT}
 	  </body>
