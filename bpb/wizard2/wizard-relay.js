@@ -690,9 +690,16 @@ class CFAccount {
     }
 
     // every Pages project of the account, with its D1 bindings
+    // (the Pages list endpoint caps per_page at 10 - a higher value throws code 8000024 - so this pages through)
     async listPages() {
-        const projects = await this.api('GET', '/pages/projects?per_page=100');
-        return (projects ?? []).map(p => {
+        const projects = [];
+        for (let page = 1; ; page++) {
+            const batch = await this.api('GET', `/pages/projects?page=${page}&per_page=10`);
+            if (!batch || !batch.length) break;
+            projects.push(...batch);
+            if (batch.length < 10) break;
+        }
+        return projects.map(p => {
             const dbs = p.deployment_configs?.production?.d1_databases ?? {};
             return {
                 name: p.name, kind: 'pages',
@@ -753,14 +760,16 @@ async function fetchXhttpHelper(sourceUrl) {
     const urls = [];
     if (sourceUrl && /\/[^\/]+\.m?js(\?.*)?$/.test(sourceUrl)) urls.push(sourceUrl.replace(/\/[^\/]+$/, '/alis-xhttp.js'));
     urls.push(XHTTP_HELPER_URL);
-    for (const u of urls) {
+    const tried = [];
+    for (const u of [...new Set(urls)]) {
         try {
-            const r = await fetch(u, { cache: 'no-store' });
+            const r = await fetch(`${u}${u.includes('?') ? '&' : '?'}t=${Date.now()}`, { headers: { 'Cache-Control': 'no-cache' } });
             const text = r.ok ? await r.text() : '';
             if (text.includes('class XhttpSession')) return text;
-        } catch { }
+            tried.push(`${u} -> ${r.ok ? 'no XhttpSession class in file' : 'status ' + r.status}`);
+        } catch (err) { tried.push(`${u} -> ${err.message ?? err}`); }
     }
-    throw new Error('alis-xhttp.js was not found next to the panel source. Upload it to the same repository folder.');
+    throw new Error(`alis-xhttp.js could not be loaded: ${tried.join(' | ')}`);
 }
 
 /* ----------------------------- deploy flows ------------------------------ */
@@ -1253,9 +1262,16 @@ class RelayAccount {
     }
 
     /* ---- pages ---- */
+    // (the Pages list endpoint caps per_page at 10 - a higher value throws code 8000024 - so this pages through)
     async listPages() {
-        const list = await this.api('GET', '/pages/projects?per_page=100');
-        return (list ?? []).map(p => {
+        const list = [];
+        for (let page = 1; ; page++) {
+            const batch = await this.api('GET', `/pages/projects?page=${page}&per_page=10`);
+            if (!batch || !batch.length) break;
+            list.push(...batch);
+            if (batch.length < 10) break;
+        }
+        return list.map(p => {
             const prod = p.deployment_configs?.production ?? {};
             const env = prod.env_vars ?? {};
             const t = env.TARGET && typeof env.TARGET.value === 'string' ? env.TARGET.value : '';
