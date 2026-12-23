@@ -262,8 +262,9 @@ function safeDecodeURI(value) {
 function getUserProtocols(user) {
 	const t = String((user && user.connection_type) || "vl" + "e" + "ss").toLowerCase();
 	const trojan = t.includes("trojan");
-	const vless = t.includes("vl" + "e" + "ss") || !trojan;
-	return { vless, trojan, ss: false };
+	const ss = t.includes("shadowsocks");
+	const vless = t.includes("vl" + "e" + "ss") || (!trojan && !ss);
+	return { vless, trojan, ss };
 }
 function normPrefix(p) {
 	p = String(p || "").trim().replace(/^\/+|\/+$/g, "");
@@ -583,7 +584,7 @@ function normalizeConnectionType(protocols, connectionType, fallback) {
 	let list = [];
 	if (Array.isArray(protocols)) list = protocols;
 	else if (typeof connectionType === "string" && connectionType) list = connectionType.split(",");
-	const allowed = ["vl" + "e" + "ss", "trojan"];
+	const allowed = ["vl" + "e" + "ss", "trojan", "shadowsocks"];
 	const out = [];
 	for (const p of list) {
 		const k = String(p || "").trim().toLowerCase();
@@ -836,6 +837,7 @@ const Router = {
 				}
 			} catch (e) {}
 			const storedData = { proxy_ip: proxyIP };
+			if (new URL(request.url).pathname.endsWith("/ss")) return await handleShadowsocks(env, storedData, ctx, request);
 			return handlevIees(env, storedData, ctx, request);
 		} catch (e) {
 			return new Response("Internal Server Error", { status: 500 });
@@ -2138,6 +2140,11 @@ const SubscriptionService = {
 					}
 					if (protoFlags.vless) links.push("vl" + "e" + "ss://" + user.uuid + "@" + ip + ":" + portStr + "?path=" + currentDynPath + "&security=" + tlsVal + "&encryption=none&insecure=0&host=" + hostHdr + "&fp=" + fp + "&type=ws&allowInsecure=0&sni=" + sniVal + userFrag + "#" + encodeURIComponent(remark));
 					if (protoFlags.trojan) links.push("trojan://" + encodeURIComponent(trojanPass) + "@" + ip + ":" + portStr + "?security=" + tlsVal + "&type=ws&host=" + hostHdr + "&path=" + currentDynPath + "&sni=" + sniVal + "&fp=" + fp + userFrag + "#" + encodeURIComponent(remark + " (Trojan)"));
+					if (protoFlags.ss) {
+						const cred = btoa(String.fromCharCode(...new TextEncoder().encode("aes-256-gcm:" + trojanPass))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+						const opts = "v2ray-plugin;mode=websocket;mux=0;host=" + hostHdr + ";path=" + decodeURIComponent(currentDynPath) + "/ss" + (tlsVal === "tls" ? ";tls" : "");
+						links.push("ss://" + cred + "@" + ip + ":" + portStr + "/?plugin=" + encodeURIComponent(opts) + "#" + encodeURIComponent(remark + " (SS)"));
+					}
 				}
 			}
 		}
@@ -2217,6 +2224,10 @@ const SubscriptionService = {
 							const o = { type: "trojan", tag: `ALIS-Trojan-${ib.id}-${ip}-${portStr}-loc${locIdx}`, server: ip, server_port: parseInt(portStr), password: trojanPass, transport: { type: "ws", path: currentDynPath, headers: { Host: hostHdr } }, ...sock };
 							if (isTlsPort) o.tls = tlsObj;
 							outbounds.push(o);
+						}
+						if (protoFlags.ss) {
+							const opts = "mode=websocket;mux=0;host=" + hostHdr + ";path=" + currentDynPath + "/ss" + (isTlsPort ? ";tls" : "");
+							outbounds.push({ type: "shadowsocks", tag: `ALIS-SS-${ib.id}-${ip}-${portStr}-loc${locIdx}`, server: ip, server_port: parseInt(portStr), method: "aes-256-gcm", password: trojanPass, plugin: "v2ray-plugin", plugin_opts: opts, ...sock });
 						}
 					}
 				}
@@ -2430,6 +2441,113 @@ async function handleXhttpPost(request, env, ctx) {
 		}
 	} catch (e) {}
 	return new Response(sock.readable, { status: 200, headers });
+}
+// Shadowsocks (aes-256-gcm روی WebSocket): رمزگشایی می‌شه و با هدر Trojan به همون موتور اتصال داده می‌شه
+async function ssMasterKey(password) {
+	const pw = new TextEncoder().encode(password);
+	const out = new Uint8Array(32);
+	let prev = new Uint8Array(0);
+	for (let i = 0; i < 32; i += 16) {
+		prev = new Uint8Array(await crypto.subtle.digest("MD5", ssJoin(prev, pw)));
+		out.set(prev, i);
+	}
+	return crypto.subtle.importKey("raw", out, "HKDF", false, ["deriveKey"]);
+}
+function ssJoin(a, b) {
+	const o = new Uint8Array(a.length + b.length);
+	o.set(a);
+	o.set(b, a.length);
+	return o;
+}
+function ssCipher(master, salt) {
+	const nonce = new Uint8Array(12);
+	const keyP = crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-1", salt, info: new TextEncoder().encode("ss-subkey") }, master, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+	return async (op, data) => {
+		const iv = nonce.slice();
+		for (let i = 0; i < 12; i++) { nonce[i]++; if (nonce[i] !== 0) break; }
+		return new Uint8Array(await crypto.subtle[op]({ name: "AES-GCM", iv }, await keyP, data));
+	};
+}
+function ssAdapter(ws, master, password) {
+	const listeners = {};
+	const emit = (t, e) => { for (const f of listeners[t] || []) f(e); };
+	let buf = new Uint8Array(0), dec = null, need = 0, first = true, enc = null;
+	let inbound = Promise.resolve(), outbound = Promise.resolve();
+	const fail = () => { try { ws.close(); } catch (e) {} emit("close", {}); };
+	const onData = async (chunk) => {
+		buf = ssJoin(buf, chunk);
+		if (!dec) {
+			if (buf.length < 32) return;
+			dec = ssCipher(master, buf.slice(0, 32));
+			buf = buf.slice(32);
+		}
+		for (;;) {
+			if (!need) {
+				if (buf.length < 18) return;
+				const l = await dec("decrypt", buf.slice(0, 18));
+				need = ((l[0] << 8) | l[1]) & 0x3fff;
+				buf = buf.slice(18);
+			}
+			if (buf.length < need + 16) return;
+			let data = await dec("decrypt", buf.slice(0, need + 16));
+			buf = buf.slice(need + 16);
+			need = 0;
+			if (first) {
+				first = false;
+				data = ssJoin(new TextEncoder().encode(sha224Pure(password) + "\r\n\u0001"), ssAddrThenCrlf(data));
+			}
+			emit("message", { data: data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) });
+		}
+	};
+	ws.addEventListener("message", (e) => {
+		if (typeof e.data === "string") return fail();
+		inbound = inbound.then(() => onData(new Uint8Array(e.data))).catch(fail);
+	});
+	ws.addEventListener("close", (e) => { inbound = inbound.then(() => emit("close", e)); });
+	ws.addEventListener("error", (e) => emit("error", e));
+	return {
+		binaryType: "arraybuffer",
+		get readyState() { return ws.readyState; },
+		accept() {},
+		addEventListener(t, f) { (listeners[t] = listeners[t] || []).push(f); },
+		send(d) {
+			const u8 = d instanceof Uint8Array ? d.slice() : new Uint8Array(d).slice();
+			outbound = outbound.then(async () => {
+				const parts = [];
+				if (!enc) {
+					const salt = crypto.getRandomValues(new Uint8Array(32));
+					enc = ssCipher(master, salt);
+					parts.push(salt);
+				}
+				for (let i = 0; i < u8.length; i += 0x3fff) {
+					const piece = u8.subarray(i, i + 0x3fff);
+					parts.push(await enc("encrypt", new Uint8Array([piece.length >> 8, piece.length & 255])), await enc("encrypt", piece));
+				}
+				ws.send(parts.reduce(ssJoin, new Uint8Array(0)));
+			}).catch(fail);
+		},
+		close(code, reason) { outbound = outbound.then(() => ws.close(code, reason)).catch(() => {}); },
+	};
+}
+// آدرس SS همون قالب SOCKS5 تروجانه؛ فقط بعد از پورت یه CRLF می‌خواد
+function ssAddrThenCrlf(d) {
+	const len = d[0] === 1 ? 7 : d[0] === 4 ? 19 : d[0] === 3 ? 4 + d[1] : 0;
+	if (!len || d.length < len) throw new Error("bad ss header");
+	return ssJoin(ssJoin(d.subarray(0, len), new Uint8Array([13, 10])), d.subarray(len));
+}
+async function handleShadowsocks(env, storedData, ctx, request) {
+	const pm = parseConnPath(new URL(request.url).pathname);
+	const row = pm.userKey ? await env.DB.prepare("SELECT uuid, password FROM users WHERE lower(path_key) = ? OR uuid LIKE ?").bind(pm.userKey, "%-" + pm.userKey).first() : null;
+	if (!row) return new Response("Not Found", { status: 404 });
+	const password = row.password || row.uuid;
+	const master = await ssMasterKey(password);
+	const pair = new WebSocketPair();
+	const [client, server] = Object.values(pair);
+	server.accept();
+	server.binaryType = "arraybuffer";
+	const early = await handlevIees(env, storedData, ctx, request, ssAdapter(server, master, password));
+	if (early) return early;
+	return new Response(null, { status: 101, webSocket: client });
 }
 async function handlevIees(env, storedData = null, ctx = null, request = null, injectedSock = null) {
 	// اگه تعداد کانکشن هم‌زمان روی این ایزوله از سقف رد بشه، کانکشن جدید رو رد می‌کنیم تا حافظه پر نشه.
@@ -4694,6 +4812,66 @@ const COMMON_TOAST_JS = `
 			}
 		};
 `;
+// پوسته‌ی اختصاصی Alis برای همه‌ی صفحه‌ها (ورود، نصب، پنل، وضعیت)
+const ALIS_SKIN = `<style>
+html.dark body{background:radial-gradient(120% 60% at 50% 0,#0b3a75 0,transparent 70%),#000318 fixed !important}
+html:not(.dark) body{background:linear-gradient(180deg,#dbeafe,#f8fafc 40%) fixed !important}
+body{font-family:Vazirmatn,Tahoma,system-ui,sans-serif}
+body > div.max-w-md{border-radius:26px !important;box-shadow:0 30px 70px -25px #0008,inset 0 1px 0 #ffffff14 !important}
+header{border-bottom-color:#60a5fa44 !important;backdrop-filter:blur(12px)}
+input:not([type=checkbox]):not([type=radio]):not([type=range]),select,textarea{border-radius:14px !important}
+input:focus,select:focus,textarea:focus{outline:0;box-shadow:0 0 0 3px #3b82f655 !important}
+button{transition:transform .12s,filter .12s}
+button:active{transform:scale(.96)}
+[class*="rounded-md"]{border-radius:14px}
+body .ax-ov{align-items:flex-end !important;padding:0 !important;backdrop-filter:blur(6px)}
+body .ax-bx{max-width:520px !important;border-radius:28px 28px 0 0 !important;background:linear-gradient(180deg,#14213d,#0b1226) !important;border-color:#60a5fa55 !important;animation:al-up .25s ease-out;padding-bottom:calc(20px + env(safe-area-inset-bottom,0px)) !important}
+body .ax-bx::before{content:"";display:block;width:44px;height:5px;border-radius:9px;background:#64748b;margin:0 auto 12px}
+body .ax-opt{border-radius:18px !important;padding:15px 16px !important;background:#ffffff0a !important;border-color:#ffffff14 !important}
+body .ax-opt.on{background:linear-gradient(135deg,#1d4ed8,#0ea5e9) !important;border-color:#93c5fd !important}
+.al-brand{display:inline-flex;align-items:center;gap:10px;cursor:pointer;font-weight:800;margin:4px 0;flex:none}
+.al-brand img{width:42px;height:42px;border-radius:15px;object-fit:cover;border:2px solid #60a5fa;box-shadow:0 6px 18px #2563eb66}
+@keyframes al-up{from{transform:translateY(60%);opacity:0}}
+@media (prefers-reduced-motion:reduce){*{animation:none !important;transition:none !important}}
+</style>
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+  var KEY = 'alis_brand', saved = {};
+  try { saved = JSON.parse(localStorage.getItem(KEY)) || {}; } catch (e) {}
+  var logo = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#1d4ed8"/><path d="M15 49 32 13l17 36M22 37h20" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg>');
+  var host = document.querySelector('header') || document.querySelector('body > div');
+  if (!host) return;
+  var box = document.createElement('div'), img = document.createElement('img'), name = document.createElement('span');
+  box.className = 'al-brand'; box.title = 'تغییر عکس و اسم'; img.alt = '';
+  function draw() { img.src = saved.img || logo; name.textContent = saved.name || 'علیرضا'; }
+  function store() { try { localStorage.setItem(KEY, JSON.stringify(saved)); } catch (e) {} draw(); }
+  draw(); box.appendChild(img); box.appendChild(name); host.insertBefore(box, host.firstChild);
+  box.addEventListener('click', function () {
+    var o = document.createElement('div');
+    o.className = 'ax-ov';
+    o.style.cssText = 'position:fixed;inset:0;z-index:9500;background:#000a;display:flex;justify-content:center;direction:rtl';
+    o.innerHTML = '<div class="ax-bx" style="width:100%;color:#fff;padding:16px;overflow:auto;max-height:80vh"><b>عکس و اسم پنل</b><p>اسم<input type="text" data-n maxlength="24" style="display:block;width:100%;padding:10px;color:#000"></p><p>عکس<input type="file" accept="image/*" data-f style="display:block"></p><button type="button" data-r>برگشت به پیش‌فرض</button> | <button type="button" data-x>بستن</button></div>';
+    document.body.appendChild(o);
+    var input = o.querySelector('[data-n]');
+    input.value = saved.name || '';
+    input.oninput = function () { saved.name = input.value.trim(); store(); };
+    o.querySelector('[data-f]').onchange = function () {
+      var file = this.files[0];
+      if (!file) return;
+      var pic = new Image();
+      pic.onload = function () {
+        var c = document.createElement('canvas'), s = Math.min(pic.width, pic.height);
+        c.width = c.height = 128;
+        c.getContext('2d').drawImage(pic, (pic.width - s) / 2, (pic.height - s) / 2, s, s, 0, 0, 128, 128);
+        saved.img = c.toDataURL('image/jpeg', 0.85); store(); URL.revokeObjectURL(pic.src);
+      };
+      pic.src = URL.createObjectURL(file);
+    };
+    o.querySelector('[data-r]').onclick = function () { saved = {}; input.value = ''; store(); };
+    o.querySelector('[data-x]').onclick = function () { o.remove(); };
+  });
+});
+</script>`;
 const HTML_TEMPLATES = {
 	nginx: `<!DOCTYPE html>
 <html lang="fa" dir="rtl" class="dark">
@@ -4729,6 +4907,7 @@ const HTML_TEMPLATES = {
 	<meta name="viewport" content="width=device-width, initial-scale=1.0">
 	<title>تعریف رمز عبور پـنـل</title>
 	${COMMON_HEAD}
+${ALIS_SKIN}
 </head>
 <body class="bg-gray-50 text-gray-900 dark:bg-amoled-bg dark:text-zinc-100 min-h-screen flex items-center justify-center p-4">
 	<div class="w-full max-w-md bg-white dark:bg-amoled-card border border-gray-200 dark:border-amoled-border rounded-md shadow-xl p-6 relative z-10">
@@ -4794,6 +4973,7 @@ const HTML_TEMPLATES = {
 	<meta name="viewport" content="width=device-width, initial-scale=1.0">
 	<title>ورود به پــنــل مدیریت</title>
 	${COMMON_HEAD}
+${ALIS_SKIN}
 </head>
 <body class="bg-gray-50 text-gray-900 dark:bg-amoled-bg dark:text-zinc-100 min-h-screen flex items-center justify-center p-4">
 	<div class="w-full max-w-md bg-white dark:bg-amoled-card border border-gray-200 dark:border-amoled-border rounded-md shadow-xl p-6 relative z-10">
@@ -5007,6 +5187,7 @@ const HTML_TEMPLATES = {
 				radial-gradient(800px 600px at 90% 90%, var(--bg-tint), transparent 60%);
 		}
 	</style>
+${ALIS_SKIN}
 </head>
 <body class="bg-gray-50 dark:bg-amoled-bg text-gray-900 dark:text-zinc-100 min-h-screen transition-colors duration-200">
 	<canvas id="waves" class="bg-canvas"></canvas>
@@ -5015,7 +5196,7 @@ const HTML_TEMPLATES = {
 			<div class="flex flex-row flex-wrap justify-center items-center gap-3 w-full md:w-auto">
 				<h1 class="text-lg font-bold flex items-center gap-2" dir="ltr">
 					<svg viewBox="0 0 64 64" width="26" height="26" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="display:inline-block;vertical-align:middle"><defs><linearGradient id="alg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#22d3ee"/><stop offset=".55" stop-color="#6366f1"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#alg)"/><path d="M20 47 L32 17 L44 47" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><path d="M25.5 37 H38.5" stroke="#fff" stroke-width="5" stroke-linecap="round"/><circle cx="32" cy="12.5" r="3.5" fill="#fff" opacity=".92"/></svg> A L I S
-					<span id="panel-version" class="text-xs px-2 py-0.5 font-semibold bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-400 rounded-full">v4.4.0</span>
+					<span id="panel-version" class="text-xs px-2 py-0.5 font-semibold bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-400 rounded-full">v4.6.0</span>
 				</h1>
 				
 			</div>
@@ -5640,11 +5821,12 @@ const HTML_TEMPLATES = {
 									<select id="input-protocol" onchange="syncProtocolBoxes()" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-semibold text-gray-800 dark:text-zinc-100 shadow-sm cursor-pointer">
 										<option value="vless" selected>vless</option>
 										<option value="trojan">trojan</option>
+										<option value="shadowsocks">shadowsocks (فقط WebSocket)</option>
 										<option value="both">vless + trojan (هر دو در یک اینباند)</option>
 									</select>
 									<input type="checkbox" id="input-proto-vless" checked class="hidden">
 									<input type="checkbox" id="input-proto-trojan" class="hidden">
-									<p class="mt-1 text-[10px] font-medium text-gray-500 dark:text-zinc-400">VMess پشتیبانی نمی‌شه: ورکر کلودفلر فقط VLESS و Trojan رو سرو می‌کنه.</p>
+									<p class="mt-1 text-[10px] font-medium text-gray-500 dark:text-zinc-400">VMess پشتیبانی نمی‌شه: ورکر کلودفلر VLESS، Trojan و Shadowsocks رو سرو می‌کنه.</p>
 								</div>
 								<div>
 									<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">Address (آدرس اتصال در کانفیگ؛ خالی = دامنه‌ی همین پنل)</label>
@@ -6822,7 +7004,8 @@ function alisInboundCard(ib) {
 	var active = ib.is_active !== 0;
 	var ct = String(ib.connection_type || 'vless');
 	var chips = '';
-	if (ct.indexOf('trojan') === -1 || ct.indexOf('vless') !== -1) chips += alisChip('VLESS', 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-300');
+	if (ct.indexOf('vless') !== -1 || (ct.indexOf('trojan') === -1 && ct.indexOf('shadowsocks') === -1)) chips += alisChip('VLESS', 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-300');
+	if (ct.indexOf('shadowsocks') !== -1) chips += alisChip('Shadowsocks', 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300');
 	if (ct.indexOf('trojan') !== -1) chips += alisChip('Trojan', 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-300');
 	chips += alisChip('fp: ' + alisEsc(ib.fingerprint || 'unsafe'), 'bg-gray-100 text-gray-700 dark:bg-zinc-800 dark:text-zinc-300');
 	if (ib.advanced_frag) chips += alisChip('fm', 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-300');
@@ -7280,7 +7463,7 @@ function alisFillInboundExtra(ib) {
 	var $ = function(id) { return document.getElementById(id); };
 	var ct = String(ib.connection_type || 'vless');
 	var hasT = ct.indexOf('trojan') !== -1, hasV = ct.indexOf('vless') !== -1;
-	if ($('input-protocol')) $('input-protocol').value = (hasT && hasV) ? 'both' : (hasT ? 'trojan' : 'vless');
+	if ($('input-protocol')) $('input-protocol').value = ct.indexOf('shadowsocks') !== -1 ? 'shadowsocks' : (hasT && hasV) ? 'both' : (hasT ? 'trojan' : 'vless');
 	syncProtocolBoxes();
 	if ($('input-address')) $('input-address').value = ib.address || host;
 	if ($('input-ws-host')) $('input-ws-host').value = ib.ws_host || host;
@@ -8278,7 +8461,7 @@ async function testUserSocksProxy() {
 				window.location.reload();
 			}
 		}
-const CURRENT_VERSION = '4.4.0';
+const CURRENT_VERSION = '4.6.0';
 
 		
 		
@@ -8874,6 +9057,7 @@ function alisResetTheme() {
 			vertical-align: -0.05em;
 		}
 	</style>
+${ALIS_SKIN}
 </head>
 <body class="bg-gray-50 text-gray-900 dark:bg-amoled-bg dark:text-zinc-100 min-h-screen flex flex-col items-center py-12 px-4 overflow-x-hidden">
 	<div class="w-full max-w-xl glass rounded-md shadow-2xl p-6 md:p-8 relative overflow-hidden z-10">
@@ -9383,23 +9567,18 @@ export class XhttpSession {
 		const url = new URL(request.url);
 		const m = url.pathname.match(XH_ROUTE);
 		if (!m) return new Response("Not Found", { status: 404 });
-		if (request.method === "GET") return this.download(request, url.origin + m[1]);
+		if (request.method === "GET") return this.download();
 		if (this.closed) return new Response("closed", { status: 410 });
 		this.arm();
 		if (m[3] !== undefined) return this.packet(request, Number(m[3]));
 		return this.streamUp(request);
 	}
-	async download(request, base) {
+	// Durable Object فقط آپلود مرتب‌شده رو تحویل می‌ده؛ اتصال پروکسی و دانلود توی خود ورکر اجرا می‌شه
+	download() {
 		if (this.started) return new Response("conflict", { status: 409 });
 		this.started = true;
 		clearTimeout(this.timer);
-		const inner = new Request(base + "/", { method: "POST", headers: request.headers, body: this.upload, duplex: "half" });
-		const ctx = { waitUntil: (p) => this.state.waitUntil(p), passThroughOnException() {} };
-		const res = await PANEL_APP.fetch(inner, this.env, ctx);
-		if (res.status !== 200) { this.close(); return res; }
-		const headers = new Headers(res.headers);
-		headers.set("Content-Type", "text/event-stream");
-		return new Response(res.body, { status: 200, headers });
+		return new Response(this.upload, { status: 200, headers: { "Content-Type": "application/octet-stream", "Cache-Control": "no-store" } });
 	}
 	async packet(request, seq) {
 		const data = new Uint8Array(await request.arrayBuffer());
@@ -9452,7 +9631,18 @@ export default {
 		const isSession = m && m[2] && env.XH && !url.pathname.startsWith("/api/")
 			&& (request.method === "GET" || request.method === "POST")
 			&& (request.headers.get("Upgrade") || "").toLowerCase() !== "websocket";
-		if (isSession) return env.XH.get(env.XH.idFromName(m[2])).fetch(request);
+		if (isSession) {
+			const session = env.XH.get(env.XH.idFromName(m[2]));
+			if (request.method === "POST") return session.fetch(request);
+			const up = await session.fetch(request);
+			if (up.status !== 200) return up;
+			const inner = new Request(url.origin + m[1] + "/", { method: "POST", headers: request.headers, body: up.body, duplex: "half" });
+			const res = await PANEL_APP.fetch(inner, env, ctx);
+			if (res.status !== 200) { up.body.cancel().catch(() => {}); return res; }
+			const headers = new Headers(res.headers);
+			headers.set("Content-Type", "text/event-stream");
+			return new Response(res.body, { status: 200, headers });
+		}
 		return PANEL_APP.fetch(request, env, ctx);
 	},
 };
