@@ -4824,37 +4824,50 @@ input:focus,select:focus,textarea:focus{outline:0;box-shadow:0 0 0 3px #3b82f655
 button{transition:transform .12s,filter .12s}
 button:active{transform:scale(.96)}
 [class*="rounded-md"]{border-radius:14px}
-body .ax-ov{align-items:flex-end !important;padding:0 !important;backdrop-filter:blur(6px)}
-body .ax-bx{max-width:520px !important;border-radius:28px 28px 0 0 !important;background:linear-gradient(180deg,#14213d,#0b1226) !important;border-color:#60a5fa55 !important;animation:al-up .25s ease-out;padding-bottom:calc(20px + env(safe-area-inset-bottom,0px)) !important}
-body .ax-bx::before{content:"";display:block;width:44px;height:5px;border-radius:9px;background:#64748b;margin:0 auto 12px}
-body .ax-opt{border-radius:18px !important;padding:15px 16px !important;background:#ffffff0a !important;border-color:#ffffff14 !important}
+/* مودال‌ها وسط صفحه، نه از پایین */
+body .ax-ov{align-items:center !important;justify-content:center !important;padding:16px !important;backdrop-filter:blur(6px)}
+body .ax-bx{max-width:420px !important;width:100% !important;max-height:min(78vh,620px) !important;overflow:auto !important;border-radius:22px !important;background:linear-gradient(180deg,#14213d,#0b1226) !important;border-color:#60a5fa55 !important;animation:al-pop .18s ease-out;box-shadow:0 30px 80px -20px #000a}
+body .ax-opt{border-radius:16px !important;padding:14px 16px !important;background:#ffffff0a !important;border-color:#ffffff14 !important;transition:transform .1s}
+body .ax-opt:active{transform:scale(.98)}
 body .ax-opt.on{background:linear-gradient(135deg,#1d4ed8,#0ea5e9) !important;border-color:#93c5fd !important}
-.al-brand{display:inline-flex;align-items:center;gap:10px;cursor:pointer;font-weight:800;margin:4px 0;flex:none}
-.al-brand img{width:42px;height:42px;border-radius:15px;object-fit:cover;border:2px solid #60a5fa;box-shadow:0 6px 18px #2563eb66}
-@keyframes al-up{from{transform:translateY(60%);opacity:0}}
+@keyframes al-pop{from{transform:scale(.92);opacity:0}}
+/* نشان شناور کوچیک برای تغییر عکس/اسم - جدا از هدر اصلی، مزاحم نیست */
+.al-edit-fab{position:fixed;left:14px;bottom:calc(14px + env(safe-area-inset-bottom,0px));z-index:9400;width:34px;height:34px;border-radius:50%;background:#0f1b35cc;border:1px solid #60a5fa55;color:#93c5fd;display:flex;align-items:center;justify-content:center;font-size:14px;cursor:pointer;backdrop-filter:blur(6px);box-shadow:0 8px 20px -6px #000a}
+.al-toast-wrap{position:fixed;left:50%;bottom:calc(96px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);z-index:99999;display:flex;flex-direction:column;gap:8px;pointer-events:none;align-items:center}
+.al-toast{pointer-events:auto;background:#0f1b35ee;color:#e8f1ff;border:1px solid #60a5fa55;padding:10px 18px;border-radius:999px;font-size:13px;font-weight:600;box-shadow:0 12px 30px -8px #000a;animation:al-toast-in .18s ease-out,al-toast-out .25s ease-in 1.9s forwards;white-space:nowrap;max-width:88vw;overflow:hidden;text-overflow:ellipsis}
+@keyframes al-toast-in{from{transform:translateY(10px);opacity:0}}
+@keyframes al-toast-out{to{transform:translateY(6px);opacity:0}}
+/* دکمه‌های ذخیره‌ی چسبیده به پایین: یه فاصله اضافه تا پشت نوار برگه‌های مرورگر گم نشن */
+.sticky.bottom-0,[class*="sticky"][class*="bottom-0"]{padding-bottom:max(14px,env(safe-area-inset-bottom,0px)) !important;margin-bottom:64px !important}
 @media (prefers-reduced-motion:reduce){*{animation:none !important;transition:none !important}}
 </style>
 <script>
+window.alisToast = function (msg) {
+  var wrap = document.querySelector('.al-toast-wrap');
+  if (!wrap) { wrap = document.createElement('div'); wrap.className = 'al-toast-wrap'; document.body.appendChild(wrap); }
+  var el = document.createElement('div'); el.className = 'al-toast'; el.textContent = msg;
+  wrap.appendChild(el); setTimeout(function () { el.remove(); }, 2200);
+};
 document.addEventListener('DOMContentLoaded', function () {
   var KEY = 'alis_brand', saved = {};
   try { saved = JSON.parse(localStorage.getItem(KEY)) || {}; } catch (e) {}
-  var logo = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#1d4ed8"/><path d="M15 49 32 13l17 36M22 37h20" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg>');
-  var host = document.querySelector('header') || document.querySelector('body > div');
-  if (!host) return;
-  var box = document.createElement('div'), img = document.createElement('img'), name = document.createElement('span');
-  box.className = 'al-brand'; box.title = 'تغییر عکس و اسم'; img.alt = '';
-  function draw() { img.src = saved.img || logo; name.textContent = saved.name || 'علیرضا'; }
-  function store() { try { localStorage.setItem(KEY, JSON.stringify(saved)); } catch (e) {} draw(); }
-  draw(); box.appendChild(img); box.appendChild(name); host.insertBefore(box, host.firstChild);
-  box.addEventListener('click', function () {
+  function applyBrand() {
+    if (saved.name) { document.querySelectorAll('[data-alis-name], .al-brand-text').forEach(function (n) { n.textContent = saved.name; }); }
+    if (saved.img) { document.querySelectorAll('[data-alis-logo], .al-brand-logo').forEach(function (n) { n.src = saved.img; }); }
+  }
+  applyBrand();
+  var fab = document.createElement('div');
+  fab.className = 'al-edit-fab'; fab.title = 'تغییر عکس و اسم پنل'; fab.textContent = '✎';
+  document.body.appendChild(fab);
+  fab.addEventListener('click', function () {
     var o = document.createElement('div');
     o.className = 'ax-ov';
     o.style.cssText = 'position:fixed;inset:0;z-index:9500;background:#000a;display:flex;justify-content:center;direction:rtl';
-    o.innerHTML = '<div class="ax-bx" style="width:100%;color:#fff;padding:16px;overflow:auto;max-height:80vh"><b>عکس و اسم پنل</b><p>اسم<input type="text" data-n maxlength="24" style="display:block;width:100%;padding:10px;color:#000"></p><p>عکس<input type="file" accept="image/*" data-f style="display:block"></p><button type="button" data-r>برگشت به پیش‌فرض</button> | <button type="button" data-x>بستن</button></div>';
+    o.innerHTML = '<div class="ax-bx" style="width:100%;color:#fff;padding:18px;overflow:auto"><b>عکس و اسم پنل</b><p style="margin-top:10px">اسم<input type="text" data-n maxlength="24" style="display:block;width:100%;padding:10px;border-radius:10px;margin-top:6px;color:#000"></p><p>عکس<input type="file" accept="image/*" data-f style="display:block;margin-top:6px"></p><div style="margin-top:14px;display:flex;gap:10px"><button type="button" data-r style="flex:1;padding:10px;border-radius:10px;background:#ffffff14">پیش‌فرض</button><button type="button" data-x style="flex:1;padding:10px;border-radius:10px;background:#1d4ed8">بستن</button></div></div>';
     document.body.appendChild(o);
     var input = o.querySelector('[data-n]');
     input.value = saved.name || '';
-    input.oninput = function () { saved.name = input.value.trim(); store(); };
+    input.oninput = function () { saved.name = input.value.trim(); try { localStorage.setItem(KEY, JSON.stringify(saved)); } catch (e) {} applyBrand(); };
     o.querySelector('[data-f]').onchange = function () {
       var file = this.files[0];
       if (!file) return;
@@ -4863,15 +4876,18 @@ document.addEventListener('DOMContentLoaded', function () {
         var c = document.createElement('canvas'), s = Math.min(pic.width, pic.height);
         c.width = c.height = 128;
         c.getContext('2d').drawImage(pic, (pic.width - s) / 2, (pic.height - s) / 2, s, s, 0, 0, 128, 128);
-        saved.img = c.toDataURL('image/jpeg', 0.85); store(); URL.revokeObjectURL(pic.src);
+        saved.img = c.toDataURL('image/jpeg', 0.85);
+        try { localStorage.setItem(KEY, JSON.stringify(saved)); } catch (e) {}
+        applyBrand(); URL.revokeObjectURL(pic.src);
       };
       pic.src = URL.createObjectURL(file);
     };
-    o.querySelector('[data-r]').onclick = function () { saved = {}; input.value = ''; store(); };
+    o.querySelector('[data-r]').onclick = function () { saved = {}; input.value = ''; try { localStorage.removeItem(KEY); } catch (e) {} applyBrand(); };
     o.querySelector('[data-x]').onclick = function () { o.remove(); };
   });
 });
-</script>`;
+</script>
+`;
 const HTML_TEMPLATES = {
 	nginx: `<!DOCTYPE html>
 <html lang="fa" dir="rtl" class="dark">
@@ -7196,7 +7212,7 @@ async function cloneInbound(id) {
 	body.name = Array.from(ib.name + ' (copy)').slice(0, 60).join('');
 	body.ws_path = ib.ws_path ? '/' + window.alisRandHex(4) : '';
 	if (await alisApi('/api/inbounds', 'POST', body)) {
-		alert('✅ اینباند کپی شد.');
+		alisToast('✅ اینباند کپی شد.');
 		await loadUsers(true);
 	}
 }
@@ -7977,7 +7993,7 @@ if ('serviceWorker' in navigator) {
 		function copySubLink(encodedUsername) {
 			const username = decodeURIComponent(encodedUsername);
 			navigator.clipboard.writeText(getSubLink(username)).then(() => {
-				alert('✅ لینک ساب متنی با موفقیت کپی شد!');
+				alisToast('✅ لینک ساب متنی با موفقیت کپی شد!');
 			}).catch(() => {
 				alert('خطا در کپی کردن لینک ساب!');
 			});
@@ -7985,7 +8001,7 @@ if ('serviceWorker' in navigator) {
 		function copySingboxLink(encodedUsername) {
 			const username = decodeURIComponent(encodedUsername);
 			navigator.clipboard.writeText(getSingboxLink(username)).then(() => {
-				alert('✅ لینک ساب Sing-box با موفقیت کپی شد!');
+				alisToast('✅ لینک ساب Sing-box با موفقیت کپی شد!');
 			}).catch(() => {
 				alert('خطا در کپی کردن لینک ساب Sing-box!');
 			});
@@ -8056,7 +8072,7 @@ if ('serviceWorker' in navigator) {
 		function copyStatusLink(encodedUsername) {
 			const username = decodeURIComponent(encodedUsername);
 			navigator.clipboard.writeText(getStatusLink(username)).then(() => {
-				alert('✅ لینک صفحه وضعیت با موفقیت کپی شد!');
+				alisToast('✅ لینک صفحه وضعیت با موفقیت کپی شد!');
 			}).catch(() => {
 				alert('خطا در کپی کردن لینک صفحه وضعیت!');
 			});
@@ -9256,15 +9272,15 @@ ${COMMON_TOAST_HTML}
 			return ((window.statusUser && window.statusUser.links) || []).join('\\n');
 		}
 		function copyvIeesConfig() {
-			navigator.clipboard.writeText(getvIeesLink()).then(() => alert('✅ کـانفـیگ vIees با موفقیت کپی شد!'));
+			navigator.clipboard.writeText(getvIeesLink()).then(() => alisToast('✅ کـانفـیگ vIees با موفقیت کپی شد!'));
 		}
 		function copyTextSub() {
 			const link = window.location.protocol + '//' + getHost() + '/sub/' + encodeURIComponent(window.statusUser.sub_token || window.statusUser.username);
-			navigator.clipboard.writeText(link).then(() => alert('✅ لینک ساب متنی کپی شد!'));
+			navigator.clipboard.writeText(link).then(() => alisToast('✅ لینک ساب متنی کپی شد!'));
 		}
 		function copySingboxSub() {
 			const link = window.location.protocol + '//' + getHost() + '/singbox/' + encodeURIComponent(window.statusUser.sub_token || window.statusUser.username);
-			navigator.clipboard.writeText(link).then(() => alert('✅ لینک ساب Sing-box کپی شد!'));
+			navigator.clipboard.writeText(link).then(() => alisToast('✅ لینک ساب Sing-box کپی شد!'));
 		}
 		function toggleQrModal(show, text) {
 			const modal = document.getElementById('qr-modal');
