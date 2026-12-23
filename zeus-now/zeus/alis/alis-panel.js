@@ -738,7 +738,7 @@ async function checkAutoRotates(env, ctx) {
 }
 let cachedVipCountries = [];
 let lastVipCountriesFetch = 0;
-export default {
+const PANEL_APP = {
 	async fetch(request, env, ctx) {
 		if (!env.DB) {
 			return new Response("Database binding 'DB' is missing in Cloudflare Workers settings.", { status: 500 });
@@ -5015,7 +5015,7 @@ const HTML_TEMPLATES = {
 			<div class="flex flex-row flex-wrap justify-center items-center gap-3 w-full md:w-auto">
 				<h1 class="text-lg font-bold flex items-center gap-2" dir="ltr">
 					<svg viewBox="0 0 64 64" width="26" height="26" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="display:inline-block;vertical-align:middle"><defs><linearGradient id="alg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#22d3ee"/><stop offset=".55" stop-color="#6366f1"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#alg)"/><path d="M20 47 L32 17 L44 47" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><path d="M25.5 37 H38.5" stroke="#fff" stroke-width="5" stroke-linecap="round"/><circle cx="32" cy="12.5" r="3.5" fill="#fff" opacity=".92"/></svg> A L I S
-					<span id="panel-version" class="text-xs px-2 py-0.5 font-semibold bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-400 rounded-full">v4.3.0</span>
+					<span id="panel-version" class="text-xs px-2 py-0.5 font-semibold bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-400 rounded-full">v4.4.0</span>
 				</h1>
 				
 			</div>
@@ -6830,7 +6830,7 @@ function alisInboundCard(ib) {
 	if (ib.cipher_suites) chips += alisChip('CS', 'bg-gray-100 text-gray-700 dark:bg-zinc-800 dark:text-zinc-300');
 	if (ib.tls_mask) chips += alisChip('Mask: ' + alisEsc(ib.tls_mask), 'bg-gray-100 text-gray-700 dark:bg-zinc-800 dark:text-zinc-300');
 	if (ib.ech_config) chips += alisChip('ECH', 'bg-fuchsia-100 text-fuchsia-700 dark:bg-fuchsia-900/30 dark:text-fuchsia-300');
-	if (ib.ws_path) chips += alisChip('WS ' + alisEsc(ib.ws_path), 'bg-gray-100 text-gray-700 dark:bg-zinc-800 dark:text-zinc-300');
+	if (ib.ws_path) chips += alisChip((ib.network === 'xhttp' ? 'XHTTP ' + alisEsc(ib.xh_mode || 'packet-up') + ' ' : 'WS ') + alisEsc(ib.ws_path), 'bg-gray-100 text-gray-700 dark:bg-zinc-800 dark:text-zinc-300');
 	if (ib.alpn) chips += alisChip('ALPN ' + alisEsc(ib.alpn), 'bg-gray-100 text-gray-700 dark:bg-zinc-800 dark:text-zinc-300');
 	if (ib.exclude_sub === 1) chips += alisChip('مخفی از ساب', 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300');
 	if (ib.block_porn === 1) chips += alisChip('🔞 Block', 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300');
@@ -8278,7 +8278,7 @@ async function testUserSocksProxy() {
 				window.location.reload();
 			}
 		}
-const CURRENT_VERSION = '4.3.0';
+const CURRENT_VERSION = '4.4.0';
 
 		
 		
@@ -8637,7 +8637,7 @@ function alisResetTheme() {
   function showSec(k) { byId('ax-b-' + k).style.display = byId('ax-s-' + k).checked ? '' : 'none'; }
   var helper = null;
   function helperNote(el) {
-    function draw() { el.textContent = helper ? '✅ ورکر کمکی XHTTP فعاله؛ همه‌ی حالت‌ها.' : '⚠️ ورکر کمکی XHTTP دپلوی نشده: auto و packet-up و stream-up وصل نمی‌شن. توی ویزارد سوئیچ work XHTTP رو روشن کن.'; }
+    function draw() { el.textContent = helper ? '✅ XHTTP کامل فعاله؛ همه‌ی حالت‌ها.' : '⚠️ XHTTP فعال نشده: auto و packet-up و stream-up وصل نمی‌شن. توی ویزارد سوئیچ work XHTTP رو روشن کن.'; }
     if (helper !== null) { draw(); return; }
     fetch('/api/xh-check').then(function (r) { return r.text(); }).then(function (t) { helper = t === 'xh-ok'; draw(); }).catch(function () {});
   }
@@ -8776,7 +8776,7 @@ function alisResetTheme() {
     var c = make('<div class="ax-card" data-card><div class="ax-row"><span>🌐 دامنه</span><button type="button" class="ax-ghost" data-rm>حذف</button></div><input class="ax-in" dir="ltr" data-h placeholder="aus.alisv.ir">' +
       '<div class="ax-grid" style="margin-top:8px"><label>Transmission<select class="ax-in" data-n><option value="ws">WebSocket</option><option value="xhttp">XHTTP</option></select></label><label data-mw style="display:none">Mode<select class="ax-in" data-m>' + MODES + '</select></label>' +
       '<label>Fingerprint<select class="ax-in" data-f><option value="random">random</option><option value="chrome">chrome</option><option value="firefox">firefox</option><option value="safari">safari</option><option value="ios">ios</option><option value="android">android</option></select></label>' +
-      '<label>تعویض Path (ساعت، ۰=خاموش)<input type="number" min="0" class="ax-in" data-r value="24"></label></div>' +
+      '<label>تعویض Path (ساعت، ۰=خاموش)<input type="number" min="0" class="ax-in" data-r value="0"></label></div>' +
       '<div class="ax-sec"><label class="ax-row"><span>📅 محدودیت حجم این اینباند</span><input type="checkbox" data-q checked></label><div class="ax-grid"><label>حجم (GB)<input type="number" step="any" min="0.01" class="ax-in" data-gb value="7.6"></label><label>بازه (ساعت)<input type="number" min="1" max="24" class="ax-in" data-wh value="24"></label></div><label>ساعت ریست<input type="time" class="ax-in" data-t value="03:45"></label></div>' +
       '<div data-note style="opacity:.8"></div></div>');
     var h = c.querySelector('[data-h]'), n = c.querySelector('[data-n]');
@@ -9349,4 +9349,110 @@ const flagContainer = document.getElementById('display-flag');
 	${COMMON_WAVES_SCRIPT}
 </body>
 </html>`,
+};
+
+// XHTTP: حالت‌های packet-up / stream-up رو با Durable Object (binding به اسم XH) به stream-one تبدیل می‌کنه
+const XH_ROUTE = /^(.*\/ib\d+(?:\/loc-\d+)?)(?:\/([^\/]+))?(?:\/(\d+))?\/?$/;
+
+export class XhttpSession {
+	constructor(state, env) {
+		this.state = state;
+		this.env = env;
+		this.next = 0;
+		this.pending = new Map();
+		this.pendingBytes = 0;
+		this.started = false;
+		this.closed = false;
+		this.upload = new ReadableStream({ start: (c) => { this.ctrl = c; }, cancel: () => { this.closed = true; } });
+	}
+	close() {
+		if (this.closed) return;
+		this.closed = true;
+		this.pending.clear();
+		try { this.ctrl.close(); } catch (e) {}
+	}
+	push(u8) {
+		if (!this.closed && u8.byteLength) this.ctrl.enqueue(u8);
+	}
+	// اگه درخواست دانلود تا ۳۰ ثانیه نرسه، نشست دور ریخته می‌شه
+	arm() {
+		if (this.timer || this.started) return;
+		this.timer = setTimeout(() => { if (!this.started) this.close(); }, 30000);
+	}
+	async fetch(request) {
+		const url = new URL(request.url);
+		const m = url.pathname.match(XH_ROUTE);
+		if (!m) return new Response("Not Found", { status: 404 });
+		if (request.method === "GET") return this.download(request, url.origin + m[1]);
+		if (this.closed) return new Response("closed", { status: 410 });
+		this.arm();
+		if (m[3] !== undefined) return this.packet(request, Number(m[3]));
+		return this.streamUp(request);
+	}
+	async download(request, base) {
+		if (this.started) return new Response("conflict", { status: 409 });
+		this.started = true;
+		clearTimeout(this.timer);
+		const inner = new Request(base + "/", { method: "POST", headers: request.headers, body: this.upload, duplex: "half" });
+		const ctx = { waitUntil: (p) => this.state.waitUntil(p), passThroughOnException() {} };
+		const res = await PANEL_APP.fetch(inner, this.env, ctx);
+		if (res.status !== 200) { this.close(); return res; }
+		const headers = new Headers(res.headers);
+		headers.set("Content-Type", "text/event-stream");
+		return new Response(res.body, { status: 200, headers });
+	}
+	async packet(request, seq) {
+		const data = new Uint8Array(await request.arrayBuffer());
+		if (seq >= this.next && !this.pending.has(seq)) {
+			this.pending.set(seq, data);
+			this.pendingBytes += data.byteLength;
+		}
+		while (this.pending.has(this.next)) {
+			const chunk = this.pending.get(this.next);
+			this.pending.delete(this.next++);
+			this.pendingBytes -= chunk.byteLength;
+			this.push(chunk);
+		}
+		if (this.pending.size > 200 || this.pendingBytes > 32 * 1048576) this.close();
+		return new Response(null, { status: 200, headers: { "Cache-Control": "no-store" } });
+	}
+	streamUp(request) {
+		let beat;
+		const body = new ReadableStream({
+			start: (out) => {
+				// هدر 200 فوراً برمی‌گرده و هر ۳۰ ثانیه یه بایت پوشش می‌ره تا کلودفلر اتصال رو قطع نکنه
+				beat = setInterval(() => { try { out.enqueue(new Uint8Array([88])); } catch (e) {} }, 30000);
+				const pump = async () => {
+					try {
+						const reader = request.body.getReader();
+						for (;;) {
+							const { value, done } = await reader.read();
+							if (done || this.closed) break;
+							this.push(value);
+						}
+					} catch (e) {}
+					clearInterval(beat);
+					this.close();
+					try { out.close(); } catch (e) {}
+				};
+				pump();
+			},
+			cancel: () => { clearInterval(beat); this.close(); },
+		});
+		return new Response(body, { status: 200, headers: { "X-Accel-Buffering": "no", "Cache-Control": "no-store", "Content-Type": "text/event-stream" } });
+	}
+}
+
+export default {
+	...PANEL_APP,
+	async fetch(request, env, ctx) {
+		const url = new URL(request.url);
+		if (url.pathname === "/api/xh-check") return new Response(env.XH ? "xh-ok" : "no");
+		const m = url.pathname.match(XH_ROUTE);
+		const isSession = m && m[2] && env.XH && !url.pathname.startsWith("/api/")
+			&& (request.method === "GET" || request.method === "POST")
+			&& (request.headers.get("Upgrade") || "").toLowerCase() !== "websocket";
+		if (isSession) return env.XH.get(env.XH.idFromName(m[2])).fetch(request);
+		return PANEL_APP.fetch(request, env, ctx);
+	},
 };
