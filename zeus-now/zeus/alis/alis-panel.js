@@ -2075,10 +2075,12 @@ function dailyFields(b) {
 	}
 	return out;
 }
+// بدون binding به اسم XH فقط stream-one کار می‌کنه
+let XH_READY = false;
 function xhttpLink(user, eff, o) {
 	let x = {};
 	try { x = eff.xh_extra ? JSON.parse(eff.xh_extra) : {}; } catch (e) {}
-	const mode = eff.xh_mode || "stream-one";
+	const mode = XH_READY ? eff.xh_mode || "stream-one" : "stream-one";
 	const num = (v) => (/^\d+$/.test(v) ? Number(v) : v);
 	const extra = { mode };
 	for (const k of ["scMaxEachPostBytes", "scMinPostsIntervalMs", "xPaddingBytes"]) if (x[k]) extra[k] = x[k];
@@ -2087,7 +2089,7 @@ function xhttpLink(user, eff, o) {
 	if (xmux.maxConnections) delete xmux.maxConcurrency;
 	if (Object.keys(xmux).length) extra.xmux = xmux;
 	if (x.noSSEHeader) extra.noSSEHeader = true;
-	if (x.noGRPCHeader) extra.noGRPCHeader = true;
+	if (x.noGRPCHeader && XH_READY) extra.noGRPCHeader = true;
 	if (x.obfs === 1) {
 		const meta = getXhttpPaddingMeta(user.uuid);
 		Object.assign(extra, { xPaddingObfsMode: true, xPaddingMethod: "tokenish", xPaddingPlacement: "queryInHeader", xPaddingHeader: meta.header, xPaddingKey: meta.key });
@@ -8844,7 +8846,7 @@ function alisResetTheme() {
   function showSec(k) { byId('ax-b-' + k).style.display = byId('ax-s-' + k).checked ? '' : 'none'; }
   var helper = null;
   function helperNote(el) {
-    function draw() { el.textContent = helper ? '✅ XHTTP کامل فعاله؛ همه‌ی حالت‌ها.' : '⚠️ XHTTP فعال نشده: auto و packet-up و stream-up وصل نمی‌شن. پنل باید روی Workers باشه؛ از ویزارد جدید یه بار Update بزن.'; }
+    function draw() { el.textContent = helper ? '✅ XHTTP کامل فعاله؛ همه‌ی حالت‌ها.' : '⚠️ Durable Object فعال نیست: لینک‌ها خودکار stream-one ساخته می‌شن. برای دامنه‌ی شخصی، gRPC رو در کلودفلر روشن کن. برای همه‌ی حالت‌ها با ویزارد یه بار Update بزن.'; }
     if (helper !== null) { draw(); return; }
     fetch('/api/xh-check').then(function (r) { return r.text(); }).then(function (t) { helper = t === 'xh-ok'; draw(); }).catch(function () {});
   }
@@ -8980,7 +8982,9 @@ function alisResetTheme() {
   setTimeout(function () { if (document.scrollingElement.scrollHeight <= window.innerHeight + 40) fab.classList.add('up'); }, 1500);
 
   function domainCard(list, value) {
-    var c = make('<div class="ax-card" data-card><div class="ax-row"><span>🌐 دامنه</span><button type="button" class="ax-ghost" data-rm>حذف</button></div><input class="ax-in" dir="ltr" data-h placeholder="aus.alisv.ir">' +
+    var c = make('<div class="ax-card" data-card><div class="ax-row"><span>🌐 دامنه</span><button type="button" class="ax-ghost" data-rm>حذف</button></div>' +
+      '<label>✏️ نام اینباند<div class="ax-row"><input class="ax-in" dir="ltr" data-nm maxlength="60" placeholder="..." style="flex:1"><button type="button" class="ax-ghost" data-nr title="اسم خودکار دوباره">🔄</button></div></label>' +
+      '<input class="ax-in" dir="ltr" data-h placeholder="aus.alisv.ir">' +
       '<div class="ax-grid" style="margin-top:8px"><label>Transmission<select class="ax-in" data-n><option value="ws">WebSocket</option><option value="xhttp">XHTTP</option></select></label><label data-mw style="display:none">Mode<select class="ax-in" data-m>' + MODES + '</select></label>' +
       '<label>Fingerprint<select class="ax-in" data-f><option value="random">random</option><option value="chrome">chrome</option><option value="firefox">firefox</option><option value="safari">safari</option><option value="ios">ios</option><option value="android">android</option></select></label>' +
       '<label>تعویض Path (ساعت، ۰=خاموش)<input type="number" min="0" class="ax-in" data-r value="0"></label></div>' +
@@ -8998,6 +9002,22 @@ function alisResetTheme() {
       parts.slice(1).forEach(function (p) { domainCard(list, p); });
     });
     list.appendChild(c);
+    var nm = c.querySelector('[data-nm]');
+    nm.setAttribute('data-auto', '1');
+    nm.oninput = function () { nm.removeAttribute('data-auto'); };
+    c.querySelector('[data-nr]').onclick = function () { nm.setAttribute('data-auto', '1'); nm.value = ''; fillName(list, nm); };
+    fillName(list, nm);
+  }
+  /* اسم خودکار مثل حالت عادی (مخفف کشور + شماره)، بدون تکرار با بقیه‌ی کادرها */
+  async function fillName(list, input) {
+    var first = await alisSuggestName('inbound');
+    if (input.getAttribute('data-auto') !== '1') return;
+    var prefix = first.replace(new RegExp('[0-9]+$'), ''), used = {};
+    (window.allInbounds || []).forEach(function (x) { used[String(x.name).toLowerCase()] = 1; });
+    Array.prototype.forEach.call(list.querySelectorAll('[data-nm]'), function (el) { if (el !== input) used[el.value.trim().toLowerCase()] = 1; });
+    var k = 1;
+    while (used[(prefix + k).toLowerCase()]) k++;
+    input.value = prefix + k;
   }
   fab.onclick = function () {
     var o = overlay('<div class="ax-row"><b>⚡ ساخت سریع</b><button type="button" class="ax-ghost" data-x>✕</button></div><div style="font-size:12px;opacity:.8">هر دامنه باید واقعاً به همین ورکر برسه.</div><div data-list></div>' +
@@ -9012,15 +9032,27 @@ function alisResetTheme() {
       Array.prototype.forEach.call(list.querySelectorAll('[data-card]'), function (c) {
         var h = hostOf(c.querySelector('[data-h]').value);
         var it = { h: h, n: c.querySelector('[data-n]').value, m: c.querySelector('[data-m]').value, f: c.querySelector('[data-f]').value, r: Math.max(0, parseInt(c.querySelector('[data-r]').value, 10) || 0), q: c.querySelector('[data-q]').checked ? 1 : 0, gb: c.querySelector('[data-gb]').value || 7.6, wh: c.querySelector('[data-wh]').value || 24, t: (c.querySelector('[data-t]').value || '03:45').split(':') };
+        it.el = c.querySelector('[data-nm]');
         var key = h + it.n + it.m;
         if (h && !seen[key]) { seen[key] = 1; items.push(it); }
       });
       if (!items.length) { st.textContent = 'حداقل یک دامنه‌ی معتبر وارد کن.'; return; }
       go.disabled = true;
       await loadUsers(true);
+      var taken = {};
+      (window.allInbounds || []).forEach(function (x) { taken[String(x.name).toLowerCase()] = 1; });
+      for (var j = 0; j < items.length; j++) {
+        var el = items[j].el;
+        if (!el.value.trim()) el.setAttribute('data-auto', '1');
+        if (el.getAttribute('data-auto') === '1' && (!el.value.trim() || taken[el.value.trim().toLowerCase()])) await fillName(list, el);
+        var nv = el.value.trim();
+        if (taken[nv.toLowerCase()]) { st.textContent = 'اسم «' + nv + '» تکراریه، عوضش کن.'; go.disabled = false; return; }
+        taken[nv.toLowerCase()] = 1;
+        items[j].name = nv;
+      }
       var names = [], sort = (window.allInbounds || []).length;
       for (var i = 0; i < items.length; i++) {
-        var it = items[i], name = await alisSuggestName('inbound');
+        var it = items[i], name = it.name;
         st.textContent = 'ساخت اینباند ' + (i + 1) + ' از ' + items.length + ' ...';
         var ok = await oApi('/api/inbounds', 'POST', {
           axQuick: 1, name: name, protocols: ['vless'], port: '443', tls: 'on', address: it.h, ws_host: it.h, sni: it.h, ips: it.h,
@@ -9650,6 +9682,7 @@ export default {
 	...PANEL_APP,
 	async fetch(request, env, ctx) {
 		const url = new URL(request.url);
+		XH_READY = !!env.XH;
 		if (url.pathname === "/api/xh-check") return new Response(env.XH ? "xh-ok" : "no");
 		const m = url.pathname.match(XH_ROUTE);
 		const isSession = m && m[2] && env.XH && !url.pathname.startsWith("/api/")
