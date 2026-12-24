@@ -4837,8 +4837,13 @@ body .ax-opt.on{background:linear-gradient(135deg,#1d4ed8,#0ea5e9) !important;bo
 .al-toast{pointer-events:auto;background:#0f1b35ee;color:#e8f1ff;border:1px solid #60a5fa55;padding:10px 18px;border-radius:999px;font-size:13px;font-weight:600;box-shadow:0 12px 30px -8px #000a;animation:al-toast-in .18s ease-out,al-toast-out .25s ease-in 1.9s forwards;white-space:nowrap;max-width:88vw;overflow:hidden;text-overflow:ellipsis}
 @keyframes al-toast-in{from{transform:translateY(10px);opacity:0}}
 @keyframes al-toast-out{to{transform:translateY(6px);opacity:0}}
-/* دکمه‌های ذخیره‌ی چسبیده به پایین: یه فاصله اضافه تا پشت نوار برگه‌های مرورگر گم نشن */
-.sticky.bottom-0,[class*="sticky"][class*="bottom-0"]{padding-bottom:max(14px,env(safe-area-inset-bottom,0px)) !important;margin-bottom:64px !important}
+/* گوشی: کل پنجره (با دکمه‌هاش) یک‌جا اسکرول می‌شه؛ پایینش جای خالی داره تا پشت نوار برگه‌های مرورگر نمونه */
+@media (max-width:767px){
+#user-modal,#user-edit-modal,#settings-modal{align-items:flex-start !important;overflow-y:auto;overscroll-behavior:contain;-webkit-backdrop-filter:none !important;backdrop-filter:none !important;padding-bottom:calc(110px + env(safe-area-inset-bottom,0px)) !important}
+#user-modal>div,#user-edit-modal>div,#settings-modal>div{max-height:none !important;flex-shrink:0;margin-top:auto;margin-bottom:auto}
+#user-modal form,#user-modal form>div,#user-edit-modal form,#user-edit-modal form>div,#settings-modal>div>div{flex:none !important;min-height:auto !important;max-height:none !important;overflow:visible !important}
+#user-modal form>div>div:last-child{flex:none !important;max-height:none !important;overflow:visible !important}
+}
 @media (prefers-reduced-motion:reduce){*{animation:none !important;transition:none !important}}
 </style>
 <script>
@@ -5212,7 +5217,7 @@ ${ALIS_SKIN}
 			<div class="flex flex-row flex-wrap justify-center items-center gap-3 w-full md:w-auto">
 				<h1 class="text-lg font-bold flex items-center gap-2" dir="ltr">
 					<svg viewBox="0 0 64 64" width="26" height="26" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="display:inline-block;vertical-align:middle"><defs><linearGradient id="alg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#22d3ee"/><stop offset=".55" stop-color="#6366f1"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#alg)"/><path d="M20 47 L32 17 L44 47" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><path d="M25.5 37 H38.5" stroke="#fff" stroke-width="5" stroke-linecap="round"/><circle cx="32" cy="12.5" r="3.5" fill="#fff" opacity=".92"/></svg> A L I S
-					<span id="panel-version" class="text-xs px-2 py-0.5 font-semibold bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-400 rounded-full">v4.6.0</span>
+					<span id="panel-version" class="text-xs px-2 py-0.5 font-semibold bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-400 rounded-full">v4.6.2</span>
 				</h1>
 				
 			</div>
@@ -7846,6 +7851,7 @@ function setModalState(modalId, show) {
 			if (!modal) return;
 			const card = modal.querySelector('div');
 			if (show) {
+				modal.scrollTop = 0;
 				modal.classList.remove('opacity-0', 'pointer-events-none');
 				modal.classList.add('opacity-100', 'pointer-events-auto');
 				card.classList.remove('opacity-0', 'scale-95');
@@ -8477,7 +8483,7 @@ async function testUserSocksProxy() {
 				window.location.reload();
 			}
 		}
-const CURRENT_VERSION = '4.6.0';
+const CURRENT_VERSION = '4.6.2';
 
 		
 		
@@ -8836,7 +8842,7 @@ function alisResetTheme() {
   function showSec(k) { byId('ax-b-' + k).style.display = byId('ax-s-' + k).checked ? '' : 'none'; }
   var helper = null;
   function helperNote(el) {
-    function draw() { el.textContent = helper ? '✅ XHTTP کامل فعاله؛ همه‌ی حالت‌ها.' : '⚠️ XHTTP فعال نشده: auto و packet-up و stream-up وصل نمی‌شن. توی ویزارد سوئیچ work XHTTP رو روشن کن.'; }
+    function draw() { el.textContent = helper ? '✅ XHTTP کامل فعاله؛ همه‌ی حالت‌ها.' : '⚠️ XHTTP فعال نشده: auto و packet-up و stream-up وصل نمی‌شن. پنل باید روی Workers باشه؛ از ویزارد جدید یه بار Update بزن.'; }
     if (helper !== null) { draw(); return; }
     fetch('/api/xh-check').then(function (r) { return r.text(); }).then(function (t) { helper = t === 'xh-ok'; draw(); }).catch(function () {});
   }
