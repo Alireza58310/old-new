@@ -4861,6 +4861,8 @@ document.addEventListener('DOMContentLoaded', function () {
     if (saved.img) { document.querySelectorAll('[data-alis-logo], .al-brand-logo').forEach(function (n) { n.src = saved.img; }); }
   }
   applyBrand();
+  // دکمه‌ی مداد فقط داخل پنل (بعد از ورود ادمین)، نه صفحه‌ی ورود و نصب و وضعیت
+  if (!document.getElementById('panel-version')) return;
   var fab = document.createElement('div');
   fab.className = 'al-edit-fab'; fab.title = 'تغییر عکس و اسم پنل'; fab.textContent = '✎';
   document.body.appendChild(fab);
@@ -5217,7 +5219,7 @@ ${ALIS_SKIN}
 			<div class="flex flex-row flex-wrap justify-center items-center gap-3 w-full md:w-auto">
 				<h1 class="text-lg font-bold flex items-center gap-2" dir="ltr">
 					<svg viewBox="0 0 64 64" width="26" height="26" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="display:inline-block;vertical-align:middle"><defs><linearGradient id="alg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#22d3ee"/><stop offset=".55" stop-color="#6366f1"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#alg)"/><path d="M20 47 L32 17 L44 47" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><path d="M25.5 37 H38.5" stroke="#fff" stroke-width="5" stroke-linecap="round"/><circle cx="32" cy="12.5" r="3.5" fill="#fff" opacity=".92"/></svg> A L I S
-					<span id="panel-version" class="text-xs px-2 py-0.5 font-semibold bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-400 rounded-full">v4.6.2</span>
+					<span id="panel-version" class="text-xs px-2 py-0.5 font-semibold bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-400 rounded-full">v4.6.3</span>
 				</h1>
 				
 			</div>
@@ -8483,7 +8485,7 @@ async function testUserSocksProxy() {
 				window.location.reload();
 			}
 		}
-const CURRENT_VERSION = '4.6.2';
+const CURRENT_VERSION = '4.6.3';
 
 		
 		
