@@ -2120,7 +2120,7 @@ const SubscriptionService = {
 			}
 			const currentDynPath = encodeURIComponent(rawPath + (proxyItem !== null && proxyItem !== "" ? `/loc-${locIdx}` : ""));
 			const tagPrefix = (String(countryCode || "").toUpperCase().replace(/[^A-Z]/g, "").slice(0, 2)) || "NONE";
-			const remark = tagPrefix + " | " + flagEmoji + " | " + ib.name;
+			const remark = tagPrefix + " | " + flagEmoji + " | " + ib.name + (ib.name === user.username ? "" : " | " + user.username);
 			for (const ip of ips) {
 				for (const portStr of ports) {
 					const isTlsPort = TLS_PORTS.has(portStr);
