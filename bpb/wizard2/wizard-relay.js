@@ -47,9 +47,20 @@ function randCode() {
     // random prefix: letter/underscore first so generated names are always valid identifiers, never two the same run
     const prefixes = ['__var', '__tmp', '__cfg', '__val', '_x', '_n', '__o', '__q'];
     const pick = (arr) => arr[randInt(0, arr.length - 1)];
+    const id = () => `${pick(prefixes)}_${randString(charset, 8, 16)}`;
     let out = '';
-    for (let i = 0, n = randInt(50, 500); i < n; i++) out += `let ${pick(prefixes)}_${randString(charset, 8, 16)}_${i} = ${randInt(0, 99999)};\n`;
-    for (let i = 0, n = randInt(50, 500); i < n; i++) out += `function ${pick(prefixes)}_${randString(charset, 8, 16)}_${i}() { return ${randInt(0, 999)}; }\n`;
+    for (let i = 0, n = randInt(80, 650); i < n; i++) out += `let ${id()}_${i} = ${randInt(0, 99999)};\n`;
+    for (let i = 0, n = randInt(80, 650); i < n; i++) out += `function ${id()}_${i}() { return ${randInt(0, 999)}; }\n`;
+    // wider variety of decoy shapes, same purpose: harmless unreachable code that looks like real logic
+    for (let i = 0, n = randInt(30, 160); i < n; i++) out += `const ${id()}_${i} = (${id()}) => ${id()} + ${randInt(0, 999)};\n`;
+    for (let i = 0, n = randInt(15, 100); i < n; i++) out += `class ${id()}_${i} { constructor() { this.${id()} = ${randInt(0, 999)}; } ${id()}() { return this.${id()}; } }\n`;
+    for (let i = 0, n = randInt(15, 80); i < n; i++) {
+        const keys = Array.from({ length: randInt(2, 5) }, () => id());
+        out += `const ${id()}_${i} = { ${keys.map((k) => `${k}: ${randInt(0, 9999)}`).join(', ')} };\n`;
+    }
+    for (let i = 0, n = randInt(15, 80); i < n; i++) out += `async function ${id()}_${i}() { return await Promise.resolve(${randInt(0, 999)}); }\n`;
+    for (let i = 0, n = randInt(15, 80); i < n; i++) out += `if (${randInt(0, 1)} === 2) { ${id()}(${randInt(0, 999)}); }\n`;
+    for (let i = 0, n = randInt(10, 60); i < n; i++) { const iv = id(); out += `for (let ${iv} = 0; ${iv} < 0; ${iv}++) { ${id()}(); }\n`; }
     return out;
 }
 
@@ -98,21 +109,205 @@ function rerandomizeIdentifiers(code, ids) {
     return out;
 }
 
-// Renames the script's own top-level `const`/`let NAME =` declarations to __mNNNNNN,
-// consistently across the file (every reference, since it's a flat word-replace).
-// Only matches declarations starting at column 0, so nested/local names are untouched.
+// Reserved: names a later step of the pipeline (wrapBase64Loader) still has to find by
+// their original text after this rename has run - never put these in the mapping.
+const RESERVED_TOP_LEVEL_NAMES = new Set(['XhttpSession']);
+
+// Token-aware replace: walks the code as a tiny JS lexer (strings, template literals
+// with properly nested `${...}` and nested templates, line/block comments, regex
+// literals) and only renames bare identifier *code* tokens - never text that merely
+// happens to match inside a string, a comment, or a regex pattern. More precise than a
+// flat whole-file word-replace, which could otherwise corrupt a UI string or a regex
+// that happens to contain one of the declared names.
+function safeRenameIdentifiers(code, mapping) {
+    const KEYWORDS_BEFORE_REGEX = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await']);
+    const idStart = (c) => c !== undefined && /[A-Za-z_$]/.test(c), idPart = (c) => c !== undefined && /[A-Za-z0-9_$]/.test(c);
+    let out = '', i = 0, n = code.length, prevSignificant = '';
+    // stack of open template literals; each tracks whether we're currently inside one of
+    // its `${ ... }` expressions (and that expression's own brace nesting depth)
+    const templates = [];
+    while (i < n) {
+        const inExpr = templates.length && templates[templates.length - 1].inExpr;
+        if (!inExpr && templates.length) {
+            // --- inside template literal TEXT (not inside ${...}): copy verbatim, only watch for escapes / ` / ${ ---
+            const c = code[i];
+            if (c === '\\') { out += code.slice(i, i + 2); i += 2; continue; }
+            if (c === '`') { out += c; i++; templates.pop(); prevSignificant = '`'; continue; }
+            if (code.startsWith('${', i)) { out += '${'; i += 2; templates[templates.length - 1].inExpr = true; templates[templates.length - 1].depth = 0; prevSignificant = '{'; continue; }
+            out += c; i++; continue;
+        }
+        const c = code[i];
+        if (c === '/' && code[i + 1] === '/') { const j = code.indexOf('\n', i); const end = j === -1 ? n : j; out += code.slice(i, end); i = end; continue; }
+        if (c === '/' && code[i + 1] === '*') { const j = code.indexOf('*/', i + 2); const end = j === -1 ? n : j + 2; out += code.slice(i, end); i = end; continue; }
+        if (c === '"' || c === "'") {
+            let j = i + 1;
+            while (j < n && code[j] !== c) { if (code[j] === '\\') j++; j++; }
+            j = Math.min(j + 1, n); out += code.slice(i, j); i = j; prevSignificant = c; continue;
+        }
+        if (c === '`') { templates.push({ inExpr: false, depth: 0 }); out += c; i++; prevSignificant = '`'; continue; }
+        if (inExpr && c === '{') { templates[templates.length - 1].depth++; out += c; i++; prevSignificant = '{'; continue; }
+        if (inExpr && c === '}') {
+            const top = templates[templates.length - 1];
+            if (top.depth > 0) { top.depth--; out += c; i++; prevSignificant = '}'; continue; }
+            top.inExpr = false; out += c; i++; prevSignificant = '}'; continue;         // closes the ${...}, back to template text
+        }
+        if (c === '/' && prevSignificant !== ')' && prevSignificant !== ']' && !idPart(prevSignificant) && !/[0-9]/.test(prevSignificant)) {
+            // heuristic regex-literal scan: only treated as a regex where a value, not a divisor, is expected
+            let j = i + 1, inClass = false, ok = false;
+            while (j < n) {
+                if (code[j] === '\\') { j += 2; continue; }
+                if (code[j] === '[') inClass = true;
+                else if (code[j] === ']') inClass = false;
+                else if (code[j] === '/' && !inClass) { j++; ok = true; break; }
+                else if (code[j] === '\n') break;
+                j++;
+            }
+            if (ok) { while (j < n && /[a-z]/i.test(code[j])) j++; out += code.slice(i, j); i = j; prevSignificant = '/'; continue; }
+        }
+        if (idStart(c)) {
+            let j = i + 1; while (j < n && idPart(code[j])) j++;
+            const word = code.slice(i, j);
+            out += (word in mapping ? mapping[word] : word); i = j;
+            prevSignificant = KEYWORDS_BEFORE_REGEX.has(word) ? ';' : word; continue;
+        }
+        if (!/\s/.test(c)) prevSignificant = c;
+        out += c; i++;
+    }
+    return out;
+}
+// Renames the script's own top-level `const`/`let`/`function`/`class NAME` declarations to
+// __mNNNNNN / __fNNNNNN, consistently across the file. Only matches declarations starting at
+// column 0 (so nested/local names are untouched) and never a reserved exported name.
 function renameTopLevelDeclarations(code) {
-    const re = /^(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=/gm;
+    const varRe = /^(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=/gm;
+    const fnRe = /^(?:async\s+)?function\s*\*?\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/gm;
+    const classRe = /^class\s+([A-Za-z_$][A-Za-z0-9_$]*)/gm;
     const names = new Set();
-    let m;
-    while ((m = re.exec(code))) names.add(m[1]);
+    for (const re of [varRe, fnRe, classRe]) { let m; re.lastIndex = 0; while ((m = re.exec(code))) if (!RESERVED_TOP_LEVEL_NAMES.has(m[1])) names.add(m[1]); }
     if (!names.size) return code;
     // Object.create(null): a plain {} inherits Object.prototype, so a declared name like
     // "toString" or "constructor" would silently look up the native method instead of
     // being treated as "not renamed" - this avoids that trap.
     const mapping = Object.create(null);
-    for (const name of [...names].sort((a, b) => b.length - a.length)) mapping[name] = `__m${randInt(100000, 999999)}`;
-    return code.replace(/\b[A-Za-z_$][A-Za-z0-9_$]*\b/g, (w) => (w in mapping ? mapping[w] : w));
+    for (const name of [...names].sort((a, b) => b.length - a.length)) mapping[name] = `__m${randInt(100000, 999999)}_${randString('abcdefghijklmnopqrstuvwxyz0123456789', 3, 6)}`;
+    return safeRenameIdentifiers(code, mapping);
+}
+
+// ----------------------- whole-file renamer (default method only) ---------
+// Same consistent whole-word substitution as renameTopLevelDeclarations()
+// above (via safeRenameIdentifiers), but the candidate scan is not anchored
+// to column 0 any more: every var/let/const/function/class declaration
+// anywhere in the file - inside any function, at any nesting depth - is
+// picked up. This is a separate function used only by obfuscateForDeploy();
+// cloudStamp() (the "Dead Code" method) keeps calling the original
+// top-level-only renameTopLevelDeclarations(), unchanged.
+//
+// One token-aware pass (strings/comments/templates/regex are walked, never
+// altered or scanned for names) collects, for every bare identifier:
+//  - whether it immediately follows var / let / const / function / class
+//    (-> a declaration: only the first declarator of a `var a = 1, b = 2;`
+//    list is picked up, same safe under-detection as the simpler renamer)
+//  - whether it must NEVER be renamed:
+//      - used anywhere as `.name` (property / method access)
+//      - written as `name:` (object key, case/label, adjacent ternary branch)
+//      - shaped like an object-literal shorthand property (preceded by
+//        `{`/`,` AND followed by `}`/`,`)
+//      - defined anywhere inside a `class { ... }` body (a method is always
+//        called through `object.method()`, which the first rule already
+//        protects - renaming only the bare definition would silently break
+//        every caller)
+function scanWholeFile(code, onIdentifier) {
+    const idStart = (c) => c !== undefined && /[A-Za-z_$]/.test(c), idPart = (c) => c !== undefined && /[A-Za-z0-9_$]/.test(c);
+    const KEYWORDS_BEFORE_REGEX = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await']);
+    let i = 0, n = code.length, prevSignificant = '', lastWord = '';
+    const templates = [];
+    let braceDepth = 0;
+    const classStack = []; // braceDepth values at which a class body is currently open
+    let expectingClassBrace = false;
+    const peekNonSpace = (from) => { let k = from; while (k < n && (code[k] === ' ' || code[k] === '\t' || code[k] === '\r' || code[k] === '\n')) k++; return code[k]; };
+    while (i < n) {
+        const inExpr = templates.length && templates[templates.length - 1].inExpr;
+        if (!inExpr && templates.length) {
+            const c = code[i];
+            if (c === '\\') { i += 2; continue; }
+            if (c === '`') { i++; templates.pop(); prevSignificant = '`'; continue; }
+            if (code.startsWith('${', i)) { i += 2; templates[templates.length - 1].inExpr = true; templates[templates.length - 1].depth = 0; prevSignificant = '{'; continue; }
+            i++; continue;
+        }
+        const c = code[i];
+        if (c === '/' && code[i + 1] === '/') { const j = code.indexOf('\n', i); i = j === -1 ? n : j; continue; }
+        if (c === '/' && code[i + 1] === '*') { const j = code.indexOf('*/', i + 2); i = j === -1 ? n : j + 2; continue; }
+        if (c === '"' || c === "'") {
+            let j = i + 1;
+            while (j < n && code[j] !== c) { if (code[j] === '\\') j++; j++; }
+            i = Math.min(j + 1, n); prevSignificant = c; continue;
+        }
+        if (c === '`') { templates.push({ inExpr: false, depth: 0 }); i++; prevSignificant = '`'; continue; }
+        if (inExpr && c === '{') { templates[templates.length - 1].depth++; i++; prevSignificant = '{'; continue; }
+        if (inExpr && c === '}') {
+            const top = templates[templates.length - 1];
+            if (top.depth > 0) { top.depth--; i++; prevSignificant = '}'; continue; }
+            top.inExpr = false; i++; prevSignificant = '}'; continue;
+        }
+        if (c === '/' && prevSignificant !== ')' && prevSignificant !== ']' && !idPart(prevSignificant) && !/[0-9]/.test(prevSignificant)) {
+            let j = i + 1, inClass = false, ok = false;
+            while (j < n) {
+                if (code[j] === '\\') { j += 2; continue; }
+                if (code[j] === '[') inClass = true;
+                else if (code[j] === ']') inClass = false;
+                else if (code[j] === '/' && !inClass) { j++; ok = true; break; }
+                else if (code[j] === '\n') break;
+                j++;
+            }
+            if (ok) { while (j < n && /[a-z]/i.test(code[j])) j++; i = j; prevSignificant = '/'; continue; }
+        }
+        if (c === '{') {
+            braceDepth++;
+            if (expectingClassBrace) { classStack.push(braceDepth); expectingClassBrace = false; }
+            prevSignificant = '{'; i++; continue;
+        }
+        if (c === '}') {
+            if (classStack.length && classStack[classStack.length - 1] === braceDepth) classStack.pop();
+            braceDepth--;
+            prevSignificant = '}'; i++; continue;
+        }
+        if (idStart(c)) {
+            let j = i + 1; while (j < n && idPart(code[j])) j++;
+            const word = code.slice(i, j);
+            const next = peekNonSpace(j);
+            onIdentifier({ word, prevSignificant, next, afterKeyword: lastWord, insideClass: classStack.length > 0 });
+            if (word === 'class') expectingClassBrace = true;
+            lastWord = word;
+            prevSignificant = KEYWORDS_BEFORE_REGEX.has(word) ? ';' : word;
+            i = j; continue;
+        }
+        if (!/\s/.test(c)) prevSignificant = c;
+        i++;
+    }
+}
+
+function collectRenameTargets(code) {
+    const declared = new Set(), unsafe = new Set();
+    const declKeywords = new Set(['var', 'let', 'const', 'function', 'class']);
+    scanWholeFile(code, ({ word, prevSignificant, next, afterKeyword, insideClass }) => {
+        if (declKeywords.has(afterKeyword) && !RESERVED_TOP_LEVEL_NAMES.has(word)) declared.add(word);
+        if (prevSignificant === '.') unsafe.add(word);
+        if (next === ':') unsafe.add(word);
+        if ((prevSignificant === '{' || prevSignificant === ',') && (next === '}' || next === ',')) unsafe.add(word);
+        if (insideClass && next === '(') unsafe.add(word);
+    });
+    return [...declared].filter((name) => !unsafe.has(name));
+}
+
+// Stronger sibling of renameTopLevelDeclarations(): identical, proven
+// substitution mechanism (safeRenameIdentifiers), over the much larger
+// whole-file candidate set collected above.
+function renameAllDeclarations(code) {
+    const names = collectRenameTargets(code);
+    if (!names.length) return code;
+    const mapping = Object.create(null);
+    for (const name of names.sort((a, b) => b.length - a.length)) mapping[name] = `__m${randInt(100000, 999999)}_${randString('abcdefghijklmnopqrstuvwxyz0123456789', 3, 6)}`;
+    return safeRenameIdentifiers(code, mapping);
 }
 
 function utf8ToBase64(str) {
@@ -181,7 +376,7 @@ function obfuscateForDeploy(code) {
     const ver = detectVersion(code);                                   // read BEFORE the renaming below hides CURRENT_VERSION
     const junk = scanJunkIdentifiers(code);
     let out = junk.size ? rerandomizeIdentifiers(code, [...junk.keys()]) : code;
-    out = renameTopLevelDeclarations(out);
+    out = renameAllDeclarations(out);
     if (ver) out = out.replace(/\s*$/, '') + `\n/*@wiz-version ${ver}*/\n`;       // lives inside the base64 blob only (the scanner reads it back)
     out = wrapBase64Loader(out);
     return [randCode(), out, randCode()].join('\n');
@@ -563,7 +758,7 @@ class CFAccount {
         const md = { ...metadata };
         if (!isModule) { delete md.main_module; md.body_part = 'worker.js'; }     // classic service-worker script
         form.append('metadata', new Blob([JSON.stringify(md)], { type: 'application/json' }));
-        form.append('worker.js', new Blob([code], { type: isModule ? 'application/javascript+module' : 'application/javascript' }), 'worker.js');
+        form.append('worker.js', new Blob([stampDeploy(code)], { type: isModule ? 'application/javascript+module' : 'application/javascript' }), 'worker.js');
         return this.api('PUT', `/workers/scripts/${name}`, form);
     }
 
@@ -674,7 +869,7 @@ class CFAccount {
         const form = new FormData();
         form.append('manifest', '{}');
         form.append('branch', 'main');
-        form.append('_worker.js', new Blob([code], { type: 'application/javascript+module' }), '_worker.js');
+        form.append('_worker.js', new Blob([stampDeploy(code)], { type: 'application/javascript+module' }), '_worker.js');
         return this.api('POST', `/pages/projects/${name}/deployments`, form);
     }
 
@@ -764,16 +959,64 @@ async function buildScript(account, mainDomain, opts) {
         }
     } else ({ script, url, version, check } = await fetchSource(opts.sourceUrl, vopts));
     if (opts.xhttp === false) script = stripXhttp(script);
-    if (opts.raw) return { code: script, path: '', sourceUrl: url, version: '', bpb: false, check };   // raw: byte-for-byte as it is
-    if (!isBpbBuild(script)) return { code: opts.cloud ? cloudStamp(script) : obfuscateForDeploy(script), path: '', sourceUrl: url, version, bpb: false, check };
+    const needs = analyzeScript(script);
+    if (opts.raw) return { needs, code: script, path: '', sourceUrl: url, version: '', bpb: false, check };   // raw: byte-for-byte as it is
+    if (!isBpbBuild(script)) return { needs, code: opts.cloud ? cloudStamp(script) : obfuscateForDeploy(script), path: '', sourceUrl: url, version, bpb: false, check };
     const embeded = freshSettings(account, mainDomain);
-    return { code: opts.cloud ? cloudStamp(assembleSource(script, embeded, account.email)) : buildCode(script, embeded, account.email), path: embeded.securePath, sourceUrl: url, version, bpb: true, check };
+    return { needs, code: opts.cloud ? cloudStamp(assembleSource(script, embeded, account.email)) : buildCode(script, embeded, account.email), path: embeded.securePath, sourceUrl: url, version, bpb: true, check };
 }
 
 // the panel file itself exports the XHTTP Durable Object
+// زمان دیپلوی روی خود کد مهر می‌شه تا پنل ۲۰ ثانیه اول قفل بمونه (Workers و Pages، بدون binding)
+const stampDeploy = (code) => `${code}\n;globalThis.__ALIS_AT=Math.max(globalThis.__ALIS_AT||0,${Date.now()});\n`;
 const hasXhttpClass = (code) => /^export (class|const) XhttpSession\b/m.test(code);
 // switch off: the Durable Object class is cut out of the source before anything else touches it
 const stripXhttp = (code) => code.replace(/^export class XhttpSession\b[\s\S]*?^\}[ \t]*\r?$\n?/m, '');
+// reads what a script expects from its environment (run on the source, before any obfuscation)
+function analyzeScript(code) {
+    const uses = new Map();                                        // binding name -> methods called on env.NAME
+    const names = new Set();
+    for (const m of code.matchAll(/\benv\??\.([A-Za-z_]\w*)(?:\??\.([A-Za-z_]\w*)\s*\()?/g)) {
+        names.add(m[1]);
+        if (m[2]) uses.set(m[1], (uses.get(m[1]) ?? new Set()).add(m[2]));
+    }
+    const out = { d1: [], kv: [], ai: [], r2: [], durable: [], vars: [], cron: /\b(async\s+)?scheduled\s*\(/.test(code) };
+    for (const n of names) {
+        const u = uses.get(n) ?? new Set(), has = (...x) => x.some(y => u.has(y));
+        if (has('prepare', 'batch', 'withSession')) out.d1.push(n);
+        else if (has('idFromName', 'newUniqueId', 'idFromString', 'getByName')) out.durable.push(n);
+        else if (has('head', 'createMultipartUpload')) out.r2.push(n);
+        else if (n === 'AI' && has('run')) out.ai.push(n);
+        else if (has('getWithMetadata') || (has('get') && has('put'))) out.kv.push(n);
+        else if (/^[A-Z][A-Z0-9_]+$/.test(n) && !u.size) out.vars.push(n);
+    }
+    return out;
+}
+// adds whatever the script needs and the Worker does not have yet; nothing already bound is touched
+async function provisionNeeds(account, workerName, needs, bindings, log) {
+    const bound = new Set(bindings.map(b => b.name));
+    const add = (b, text) => { bindings.push(b); bound.add(b.name); log.success(text); };
+    const d1 = bindings.find(b => b.type === 'd1');
+    if (d1) for (const n of needs.d1) if (!bound.has(n)) add({ ...d1, name: n }, `Detected D1 binding "${n}" and connected it to the same database.`);
+    for (const n of needs.kv) {
+        if (bound.has(n)) continue;
+        try {
+            const title = `${workerName}-${n}`;
+            const list = await account.api('GET', '/storage/kv/namespaces?per_page=100') ?? [];
+            const ns = list.find(x => x.title === title) ?? await account.api('POST', '/storage/kv/namespaces', { title });
+            add({ type: 'kv_namespace', name: n, namespace_id: ns.id }, `Detected KV binding "${n}" and created / connected its namespace.`);
+        } catch (err) { log.warn(`The script needs KV "${n}" but it could not be created (does the token have "Workers KV Storage: Edit"?): ${err.message ?? err}`); }
+    }
+    for (const n of needs.ai) if (!bound.has(n)) add({ type: 'ai', name: n }, `Detected Workers AI binding "${n}".`);
+    const manual = [
+        ...needs.r2.filter(n => !bound.has(n)).map(n => `R2 bucket "${n}"`),
+        ...needs.durable.filter(n => !bound.has(n) && n !== 'XH').map(n => `Durable Object "${n}"`),
+        ...(needs.cron ? ['a Cron Trigger (the script has a scheduled handler)'] : [])
+    ];
+    if (manual.length) log.warn(`Check these yourself in the Cloudflare dashboard, the wizard does not create them: ${manual.join(', ')}.`);
+    const vars = needs.vars.filter(n => !bound.has(n) && n !== 'CF_VERSION_METADATA');
+    if (vars.length) log.warn(`The script also reads these variables (set them only if you use that feature): ${vars.join(', ')}.`);
+}
 async function migrationTag(account, name) {
     try { return (await account.api('GET', '/workers/scripts') ?? []).find(x => x.id === name)?.migration_tag ?? ''; }
     catch { return ''; }
@@ -846,6 +1089,7 @@ async function cloudHealth(url, sleep) {
         try {
             const res = await fetch(url);
             status = res.status;
+            if (res.headers.get('x-alis-gate')) return { ok: true, status };   // قفل ۲۰ ثانیه‌ای پنل، خطا نیست
             const text = (await res.text()).slice(0, 4000);
             if (/error\s*(code)?\s*[:#]?\s*1101|worker threw (a )?(runtime )?exception/i.test(text)) return { bad: true, status };
             if (status !== 404 && status < 500) return { ok: true, status };
@@ -872,6 +1116,8 @@ async function deployWorkers(env, account, workerName, databaseId, opts, { succe
         main_module: 'worker.js', compatibility_date: today(), compatibility_flags: ['nodejs_compat'],
         bindings: [{ type: 'd1', name: opts.d1Binding, id: databaseId }], ...(warning ? {} : (opts.placement ? { placement: opts.placement } : {}))
     };
+    const baseCount = reMetadata.bindings.length;
+    await provisionNeeds(account, workerName, built.needs, reMetadata.bindings, { success, warn });
     if (stub) {
         // step 2: the real script goes over source 1 (same Worker, same D1 binding)
         await sleep(opts.stepDelayMs ?? 2000);
@@ -880,6 +1126,9 @@ async function deployWorkers(env, account, workerName, databaseId, opts, { succe
         success('Step 2/2: source 2 deployed over source 1.');
     } else if (!opts.cloud && await account.reuploadWorker(workerName, built.code, reMetadata)) success('Script re-created cleanly.');
     else if (!opts.cloud) warn('Re-creating the script did not confirm, continuing anyway.');
+
+    // the re-upload above can be skipped (cloud) or unconfirmed: make sure the detected bindings are really on
+    if (reMetadata.bindings.length > baseCount && !hasXhttpClass(built.code)) await account.putWorker(workerName, built.code, reMetadata);
 
     if (opts.xhttp === false) success('work XHTTP is off: no Durable Object was deployed.');
     if (hasXhttpClass(built.code)) {
@@ -1104,13 +1353,14 @@ async function updateWorkerPanel(account, name, body) {
     const [settings, script] = await Promise.all([account.scriptSettings(name), account.getScriptText(name)]);
     if (!settings.bindings) throw new Error('Could not read the Worker bindings. Aborted so nothing is lost.');
 
-    let code, version = '', sourceUrl = '', warning = '', checkInfo = null;
+    let code, version = '', sourceUrl = '', warning = '', checkInfo = null, needs = null;
     if (mode === 'reapply') {
         if (script.parts > 1) throw new Error('This Worker has several modules, it can only be updated from a source.');
         code = script.text;
         version = detectVersion(unwrapWizardLoader(code) || code);
     } else {
         const src = await updateSource(body);
+        needs = analyzeScript(src.script);
         const embedded = extractEmbedded(script.text);
         version = src.version; sourceUrl = src.url; checkInfo = src.check;
         if (body.raw) code = src.script;                                    // raw: exactly as it is
@@ -1136,6 +1386,8 @@ async function updateWorkerPanel(account, name, body) {
     };
     // the wizard's own loader evaluates code at startup: Cloudflare only allows that from 2025-06-01 on
     if (code.includes('new Function(') && metadata.compatibility_date < '2025-06-01') metadata.compatibility_date = '2025-06-01';
+    const detected = [];
+    if (needs) await provisionNeeds(account, name, needs, metadata.bindings, { success: x => detected.push(x), warn: x => detected.push(x) });
     if (placement) metadata.placement = placement;
     if (settings.observability && typeof settings.observability.enabled === 'boolean') {
         metadata.observability = { enabled: settings.observability.enabled };
@@ -1144,7 +1396,7 @@ async function updateWorkerPanel(account, name, body) {
     if (settings.limits && typeof settings.limits.cpu_ms === 'number') metadata.limits = { cpu_ms: settings.limits.cpu_ms };
 
     let placementWarning = '';
-    const notes = [];
+    const notes = [...detected];
     const hasXh = settings.bindings.some(b => b.type === 'durable_object_namespace' && b.name === 'XH');
     if (mode === 'update') {
         if (hasXh && body.xhttp !== false && !hasXhttpClass(code)) throw new Error('This Worker uses XHTTP; update it with the new alis-panel.js.');
