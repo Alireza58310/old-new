@@ -2244,9 +2244,26 @@ const SubscriptionService = {
 		if (blockPorn && blockAds) targetDns = "udp://94.140.14.15";
 		else if (blockPorn) targetDns = "udp://1.1.1.3";
 		else if (blockAds) targetDns = "udp://94.140.14.14";
-		const config = {
+		// sing-box >= 1.12 dropped the old `{ address, detour }` DNS server shape (removed entirely in 1.14);
+// this turns our old-style address string (bare host, "local", or a scheme:// URL) into the new
+// `{ type, server, ... }` shape - see https://sing-box.sagernet.org/migration/#migrate-to-new-dns-server-formats
+function dnsAddressToServer(tag, address, detour) {
+	if (address === "local") return { tag, type: "local", detour };
+	const m = /^([a-z0-9]+):\/\/(.+)$/i.exec(address);
+	const scheme = m ? m[1].toLowerCase() : "udp";
+	const type = ["tcp", "tls", "https", "quic", "h3"].includes(scheme) ? scheme : "udp";
+	let server = m ? m[2] : address, path;
+	if (type === "https" || type === "h3") {
+		const slash = server.indexOf("/");
+		if (slash !== -1) { path = server.slice(slash); server = server.slice(0, slash); }
+	}
+	const out = { tag, type, server, detour };
+	if (path && path !== "/dns-query") out.path = path;
+	return out;
+}
+const config = {
 			log: { disabled: false, level: "info" },
-			dns: { servers: [{ tag: "remote-dns", address: targetDns, detour: outboundsList.length > 0 ? "proxy" : "direct" }, ...(bypassIr ? [{ tag: "local-dns", address: "local", detour: "direct" }] : [])], ...(bypassIr ? { rules: [{ domain_suffix: [".ir"], server: "local-dns" }] } : {}), final: "remote-dns", independent_cache: true },
+			dns: { servers: [dnsAddressToServer("remote-dns", targetDns, outboundsList.length > 0 ? "proxy" : "direct"), ...(bypassIr ? [dnsAddressToServer("local-dns", "local", "direct")] : [])], ...(bypassIr ? { rules: [{ domain_suffix: [".ir"], server: "local-dns" }] } : {}), final: "remote-dns", independent_cache: true },
 			inbounds: [{ type: "tun", tag: "tun-in", interface_name: "tun0", address: ["172.19.0.1/30", "fdfe:dcba:9876::1/126"], auto_route: true, strict_route: true, stack: "mixed" }],
 			outbounds: [
 				{ type: "selector", tag: "proxy", outbounds: outboundsList.length > 0 ? outboundsList : ["direct"] },
