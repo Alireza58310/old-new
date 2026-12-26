@@ -305,7 +305,7 @@ const INBOUND_CACHE_TTL = 8000;
 const INBOUND_FIELDS = [
 	"connection_type", "tls", "port", "ips", "fingerprint", "frag_len", "frag_int", "advanced_frag", "cipher_suites",
 	"tls_mask", "ech_config", "block_porn", "block_ads", "user_ipv6_enabled", "enable_direct", "user_socks5",
-	"user_proxy_iata", "ws_path", "ws_host", "sni", "address", "alpn", "pin_sha256", "verify_name", "sockopt", "dns_server", "bypass_ir", "network", "xh_mode", "xh_extra", "path_rotate_min", "daily_on", "daily_limit_gb", "daily_window_h", "daily_reset_min", "daily_tz",
+	"user_proxy_iata", "ws_path", "ws_host", "sni", "address", "alpn", "pin_sha256", "verify_name", "sockopt", "dns_server", "bypass_ir", "allow_quic", "network", "xh_mode", "xh_extra", "path_rotate_min", "daily_on", "daily_limit_gb", "daily_window_h", "daily_reset_min", "daily_tz",
 ];
 const VALID_FINGERPRINTS = ["chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized", "unsafe"];
 // "*" = همه‌ی اینباندهای فعال، آرایه = فقط همون‌ها، خالی = هیچ‌کدوم
@@ -500,7 +500,7 @@ function normalizeInboundBody(b) {
 		if (x && (x.length > 300 || /[\s"'<>\\]/.test(x))) return bad("ECH نامعتبره");
 		v.ech_config = x || null;
 	}
-	for (const f of ["block_porn", "block_ads", "user_ipv6_enabled", "enable_direct", "auto_rotate_ip", "exclude_sub", "bypass_ir"]) {
+	for (const f of ["block_porn", "block_ads", "user_ipv6_enabled", "enable_direct", "auto_rotate_ip", "exclude_sub", "bypass_ir", "allow_quic"]) {
 		if (b[f] !== undefined) v[f] = flag(b[f]);
 	}
 	if (b.user_socks5 !== undefined) {
@@ -1659,7 +1659,7 @@ const INBOUNDS_TABLE_SQL = "CREATE TABLE IF NOT EXISTS inbounds (id INTEGER PRIM
 // کاربرهای قدیمی (که تنظیمات اتصال رو روی خودشون داشتن) بر اساس تنظیمات مشابه گروه‌بندی می‌شن و برای هر گروه یه اینباند ساخته می‌شه.
 // لینک‌های قدیمی کاربرها (بدون /ib) همچنان با تنظیمات خودشون کار می‌کنن.
 async function ensureInboundColumns(db) {
-	const cols = [["ws_path", "TEXT"], ["ws_host", "TEXT"], ["sni", "TEXT"], ["address", "TEXT"], ["alpn", "TEXT"], ["pin_sha256", "TEXT"], ["verify_name", "TEXT"], ["sockopt", "TEXT"], ["exclude_sub", "INTEGER DEFAULT 0"], ["dns_server", "TEXT"], ["bypass_ir", "INTEGER DEFAULT 0"], ["network", "TEXT DEFAULT 'ws'"], ["xh_mode", "TEXT"], ["xh_extra", "TEXT"], ["path_rotate_min", "INTEGER DEFAULT 0"], ["path_rotated_at", "INTEGER DEFAULT 0"], ["ws_path_prev", "TEXT"], ["daily_on", "INTEGER DEFAULT 0"], ["daily_limit_gb", "REAL DEFAULT 7.6"], ["daily_window_h", "INTEGER DEFAULT 24"], ["daily_reset_min", "INTEGER DEFAULT 225"], ["daily_tz", "INTEGER DEFAULT 210"], ["daily_window_start", "INTEGER DEFAULT 0"], ["daily_used_gb", "REAL DEFAULT 0"]];
+	const cols = [["ws_path", "TEXT"], ["ws_host", "TEXT"], ["sni", "TEXT"], ["address", "TEXT"], ["alpn", "TEXT"], ["pin_sha256", "TEXT"], ["verify_name", "TEXT"], ["sockopt", "TEXT"], ["exclude_sub", "INTEGER DEFAULT 0"], ["dns_server", "TEXT"], ["bypass_ir", "INTEGER DEFAULT 0"], ["allow_quic", "INTEGER DEFAULT 0"], ["network", "TEXT DEFAULT 'ws'"], ["xh_mode", "TEXT"], ["xh_extra", "TEXT"], ["path_rotate_min", "INTEGER DEFAULT 0"], ["path_rotated_at", "INTEGER DEFAULT 0"], ["ws_path_prev", "TEXT"], ["daily_on", "INTEGER DEFAULT 0"], ["daily_limit_gb", "REAL DEFAULT 7.6"], ["daily_window_h", "INTEGER DEFAULT 24"], ["daily_reset_min", "INTEGER DEFAULT 225"], ["daily_tz", "INTEGER DEFAULT 210"], ["daily_window_start", "INTEGER DEFAULT 0"], ["daily_used_gb", "REAL DEFAULT 0"]];
 	const r = await db.prepare("PRAGMA table_info(inbounds)").all();
 	const have = new Set(((r && r.results) || []).map((x) => x.name));
 	for (const [n, d] of cols) {
@@ -2192,10 +2192,12 @@ const SubscriptionService = {
 		let blockAds = false;
 		let dnsChoice = "";
 		let bypassIr = false;
+		let allowQuic = false;
 		for (const ib of inbounds || []) {
 			const eff = applyInboundToUser(user, ib);
 			if (!dnsChoice && eff.dns_server) dnsChoice = String(eff.dns_server);
 			if (eff.bypass_ir === 1) bypassIr = true;
+			if (eff.allow_quic === 1) allowQuic = true;
 			if (eff.block_porn === 1) blockPorn = true;
 			if (eff.block_ads === 1) blockAds = true;
 			if (eff.network === "xhttp") continue;
@@ -2276,6 +2278,7 @@ const config = {
 					{ protocol: "dns", action: "hijack-dns" },
 					{ port: 53, action: "hijack-dns" },
 					{ protocol: "icmp", outbound: "direct" },
+					...(allowQuic ? [] : [{ network: "udp", port: 443, action: "reject" }]),
 					...(bypassIr ? [{ domain_suffix: [".ir"], outbound: "direct" }] : []),
 				],
 				auto_detect_interface: true,
@@ -2630,7 +2633,7 @@ async function handlevIees(env, storedData = null, ctx = null, request = null, i
 		if (ibNow) {
 			const pending = (IB_PENDING.get(ibNow) || 0) + bytes;
 			IB_PENDING.set(ibNow, pending);
-			if (pending >= 16 * 1048576 || Date.now() - (IB_FLUSHED_AT.get(ibNow) || 0) > 30000) {
+			if (pending >= 256 * 1048576 || Date.now() - (IB_FLUSHED_AT.get(ibNow) || 0) > 300000) {
 				const task = flushInbound(env, ibNow);
 				if (ctx) ctx.waitUntil(task);
 			}
@@ -2731,6 +2734,8 @@ async function handlevIees(env, storedData = null, ctx = null, request = null, i
 		}
 	};
 	let heartbeat;
+	let lastDbCheck = Date.now();
+	let lastHeavyCheck = Date.now();
 	const runHeartbeat = async () => {
 		if (serverSock.readyState === WebSocket.OPEN) {
 			try {
@@ -2739,11 +2744,19 @@ async function handlevIees(env, storedData = null, ctx = null, request = null, i
 					heartbeat = setTimeout(runHeartbeat, Math.floor(Math.random() * 5000) + 20000);
 					return;
 				}
-				await flushInbound(env, Number(liveEntry.ib) || 0);
-				if (await dailyExceeded(env, liveEntry.ib)) {
-					clearTimeout(heartbeat);
-					closeSocketQuietly(serverSock);
+				if (Date.now() - lastDbCheck < 40000) {
+					heartbeat = setTimeout(runHeartbeat, Math.floor(Math.random() * 5000) + 20000);
 					return;
+				}
+				lastDbCheck = Date.now();
+				if (Date.now() - lastHeavyCheck >= 120000) {
+					lastHeavyCheck = Date.now();
+					await flushInbound(env, Number(liveEntry.ib) || 0);
+					if (await dailyExceeded(env, liveEntry.ib)) {
+						clearTimeout(heartbeat);
+						closeSocketQuietly(serverSock);
+						return;
+					}
 				}
 				if (!(await isConnStillValid(env, validUUID, connPathKey, liveEntry.ib))) {
 					clearTimeout(heartbeat);
@@ -3201,7 +3214,7 @@ async function handlevIees(env, storedData = null, ctx = null, request = null, i
 							}
 						}
 						remoteConnWrapper.socket = s;
-						s.closed.catch(() => {}).finally(() => closeSocketQuietly(serverSock));
+						s.closed.catch(() => closeSocketQuietly(serverSock));
 						connectStreams(s, serverSock, respHeader, null, addBytes);
 					})();
 					remoteConnWrapper.connectingPromise = task;
@@ -3396,7 +3409,7 @@ async function handlevIees(env, storedData = null, ctx = null, request = null, i
 					}
 				}
 				remoteConnWrapper.socket = s;
-				s.closed.catch(() => {}).finally(() => closeSocketQuietly(serverSock));
+				s.closed.catch(() => closeSocketQuietly(serverSock));
 				// تروجان برخلاف VLESS هیچ هدر پاسخی جلوی دیتا نمی‌ذاره؛ respHeader اینجا null‌ه.
 				connectStreams(s, serverSock, null, null, addBytes);
 			})();
@@ -4004,27 +4017,13 @@ async function connectStreams(remoteSocket, webSocket, headerData, retryFunc, on
 	const downstreamSender = createDownstreamSender(webSocket, header);
 	header = null;
 	try {
-		let reader = remoteSocket.readable.getReader({ mode: "byob" });
-		let useBYOB = true;
-		reader.releaseLock();
-		if (useBYOB) {
-			// بافر واسط: تا وقتی ارسال به کلاینت مشغوله، خوندن از سوکت مقصد کاملاً متوقف نشه (قبلاً فقط ۱ تکه جا داشت
-			// و هر توقف کوتاه، خوندن رو هم قطع می‌کرد و جریان ویدیو حالت stop-and-go پیدا می‌کرد)
-			const transformStream = new TransformStream({
-				async transform(chunk, controller) {
-					hasData = true;
-					if (typeof onBytes === "function") onBytes(chunk.byteLength);
-					controller.enqueue(chunk);
-				}
-			}, new ByteLengthQueuingStrategy({ highWaterMark: 128 * 1024 }), new ByteLengthQueuingStrategy({ highWaterMark: 128 * 1024 }));
-			const writePromise = transformStream.readable.pipeTo(new WritableStream({
-				async write(chunk) {
-					await downstreamSender.send(chunk);
-				}
-			}));
-			await remoteSocket.readable.pipeTo(transformStream.writable);
-			await writePromise;
-		}
+		await remoteSocket.readable.pipeTo(new WritableStream({
+			async write(chunk) {
+				hasData = true;
+				if (typeof onBytes === "function") onBytes(chunk.byteLength);
+				await downstreamSender.sendDirect(chunk);
+			}
+		}));
 	} catch (e) {
 		let reader = null;
 		try { reader = remoteSocket.readable.getReader(); } catch (_) { reader = null; }
@@ -6310,6 +6309,10 @@ ${ALIS_SKIN}
 								<span class="text-[11px] font-bold text-gray-700 dark:text-zinc-300">Bypass IR: سایت‌های .ir مستقیم و بدون پروکسی</span>
 								<span class="relative inline-flex items-center"><input type="checkbox" id="input-bypass-ir" class="sr-only peer"><span class="w-8 h-4 bg-gray-200 rounded-full peer dark:bg-zinc-700 peer-checked:bg-cyan-500 transition-colors"></span><span class="absolute top-[2px] right-[2px] w-3 h-3 bg-white rounded-full transition-transform peer-checked:-translate-x-4"></span></span>
 							</label>
+<label class="flex items-center justify-between gap-3 p-2.5 rounded-lg border border-gray-200 dark:border-amoled-border bg-white dark:bg-slate-900 cursor-pointer">
+								<span class="text-[11px] font-bold text-gray-700 dark:text-zinc-300">QUIC (UDP 443): خاموش = مسدود</span>
+								<span class="relative inline-flex items-center"><input type="checkbox" id="input-allow-quic" class="sr-only peer"><span class="w-8 h-4 bg-gray-200 rounded-full peer dark:bg-zinc-700 peer-checked:bg-cyan-500 transition-colors"></span><span class="absolute top-[2px] right-[2px] w-3 h-3 bg-white rounded-full transition-transform peer-checked:-translate-x-4"></span></span>
+							</label>
 						</div>
 						</div>
 					</div>
@@ -7212,7 +7215,7 @@ async function cloneInbound(id) {
 	var ib = (window.allInbounds || []).find(function(x) { return x.id === Number(id); });
 	if (!ib) return;
 	var body = {};
-	['connection_type', 'port', 'ips', 'fingerprint', 'frag_len', 'frag_int', 'advanced_frag', 'cipher_suites', 'tls_mask', 'ech_config', 'block_porn', 'block_ads', 'user_ipv6_enabled', 'enable_direct', 'user_socks5', 'user_proxy_iata', 'auto_rotate_ip', 'rotate_time', 'ip_operator', 'ip_count', 'ws_host', 'sni', 'address', 'alpn', 'pin_sha256', 'verify_name', 'sockopt', 'dns_server', 'bypass_ir', 'exclude_sub', 'sort_order'].forEach(function(k) { body[k] = ib[k]; });
+	['connection_type', 'port', 'ips', 'fingerprint', 'frag_len', 'frag_int', 'advanced_frag', 'cipher_suites', 'tls_mask', 'ech_config', 'block_porn', 'block_ads', 'user_ipv6_enabled', 'enable_direct', 'user_socks5', 'user_proxy_iata', 'auto_rotate_ip', 'rotate_time', 'ip_operator', 'ip_count', 'ws_host', 'sni', 'address', 'alpn', 'pin_sha256', 'verify_name', 'sockopt', 'dns_server', 'bypass_ir', 'allow_quic', 'exclude_sub', 'sort_order'].forEach(function(k) { body[k] = ib[k]; });
 	body.name = Array.from(ib.name + ' (copy)').slice(0, 60).join('');
 	body.ws_path = ib.ws_path ? '/' + window.alisRandHex(4) : '';
 	if (await alisApi('/api/inbounds', 'POST', body)) {
@@ -7281,7 +7284,8 @@ async function saveInbound(event) {
 		sni: gv('input-sni') || host, address: gv('input-address') || host, alpn: alpnList.join(','),
 		pin_sha256: gv('input-pin-sha256'), verify_name: gv('input-verify-name'), sockopt: sock,
 		sort_order: parseInt(gv('input-sort-order'), 10) || 0, exclude_sub: gc('input-exclude-sub') ? 1 : 0,
-		dns_server: alisReadDns() || null, bypass_ir: gc('input-bypass-ir') ? 1 : 0
+		dns_server: alisReadDns() || null, bypass_ir: gc('input-bypass-ir') ? 1 : 0,
+		allow_quic: gc('input-allow-quic') ? 1 : 0
 	};
 	var url = isEditMode ? '/api/inbounds/' + Number(alisEditingInboundId) : '/api/inbounds';
 	var ok = await alisApi(url, isEditMode ? 'PUT' : 'POST', body);
@@ -7466,6 +7470,7 @@ function alisResetInboundExtra() {
 	var et = $('input-ech-toggle'); if (et) et.checked = false; toggleEchBox(false);
 	if ($('input-dns-server')) $('input-dns-server').value = ''; if ($('input-dns-custom')) $('input-dns-custom').value = ''; alisDnsChanged();
 	if ($('input-bypass-ir')) $('input-bypass-ir').checked = false;
+	if ($('input-allow-quic')) $('input-allow-quic').checked = false;
 	['input-alpn-h3', 'input-alpn-h2', 'input-alpn-http11', 'input-sockopt-toggle', 'input-sockopt-tfo', 'input-sockopt-mptcp', 'input-exclude-sub'].forEach(function(id) { if ($(id)) $(id).checked = false; });
 	if ($('input-sockopt-mark')) $('input-sockopt-mark').value = '0';
 	toggleSockoptBox(false);
@@ -7508,6 +7513,7 @@ function alisFillInboundExtra(ib) {
 	var wt = $('input-ws-path-toggle'); if (wt) wt.checked = !!ib.ws_path; toggleWsPath(!!ib.ws_path);
 	var et = $('input-ech-toggle'); if (et) et.checked = !!ib.ech_config; toggleEchBox(!!ib.ech_config);
 	alisSetDns(ib.dns_server); if ($('input-bypass-ir')) $('input-bypass-ir').checked = ib.bypass_ir === 1;
+	if ($('input-allow-quic')) $('input-allow-quic').checked = ib.allow_quic === 1;
 }
 // دکمه‌ی «آیپی سایت»: دامنه‌ی همون سایتی که الان باهاش پنل باز شده می‌ره توی باکس آیپی تمیز
 function alisSiteIp() {
@@ -9109,27 +9115,54 @@ function alisResetTheme() {
 		}
 	</style>
 ${ALIS_SKIN}
+<style>
+.st-hero{text-align:center;margin-bottom:18px}
+.st-orb{--v:100;--t:100;position:relative;width:220px;height:220px;margin:0 auto 14px}
+.st-ring{position:absolute;border-radius:50%;-webkit-mask:radial-gradient(farthest-side,transparent calc(100% - 10px),#000 calc(100% - 9px));mask:radial-gradient(farthest-side,transparent calc(100% - 10px),#000 calc(100% - 9px))}
+.st-ring-v{inset:0;background:conic-gradient(#22d3ee calc(var(--v)*1%),rgba(34,211,238,.12) 0)}
+.st-ring-t{inset:18px;background:conic-gradient(#a855f7 calc(var(--t)*1%),rgba(168,85,247,.12) 0)}
+.st-core{position:absolute;inset:40px;display:flex;flex-direction:column;align-items:center;justify-content:center}
+.st-core b{font-size:28px;color:#fff;font-variant-numeric:tabular-nums}
+.st-core span{font-size:11px;color:#a1a1aa}
+.st-name{font-size:24px;font-weight:800;color:#fff}
+.st-legend{display:flex;justify-content:center;gap:16px;font-size:11px;color:#a1a1aa;margin-top:6px}
+.st-legend i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-left:5px}
+.st-brand{font-size:11px;color:#71717a;margin-top:8px}
+#status-card{border-radius:999px!important;padding:10px 16px!important;margin-bottom:18px!important}
+.st-meters{display:flex;flex-direction:column;margin-bottom:22px;border:1px solid rgba(255,255,255,.08);border-radius:20px;background:rgba(8,12,24,.7)}
+.st-meters>div{background:none!important;border:0!important;box-shadow:none!important;padding:14px 16px!important}
+.st-meters>div+div{border-top:1px solid rgba(255,255,255,.07)!important}
+.st-meters span{font-size:12px!important}
+.st-box{border:1px solid rgba(255,255,255,.08);border-radius:20px;background:rgba(8,12,24,.7);padding:16px;margin-bottom:22px}
+.st-box h2{font-size:13px;font-weight:700;margin-bottom:10px;color:#fff}
+.st-chips{display:flex;flex-wrap:wrap;gap:8px}
+.st-chips span{font-size:12px;padding:6px 12px;border-radius:999px;border:1px solid rgba(34,211,238,.35);color:#a5f3fc}
+.st-actions{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.st-actions>button{flex-direction:column;justify-content:center!important;gap:8px;text-align:center;border-radius:18px!important;padding:16px 10px!important;font-size:12px}
+.st-actions>button>span:first-child{flex-direction:column}
+.st-actions>button:first-child{grid-column:1/-1;background:linear-gradient(120deg,#0e7490,#6d28d9)!important;color:#fff!important;border:0!important}
+.st-actions>button:first-child *{color:#fff!important}
+.st-steps{list-style:decimal;padding-right:20px;font-size:12px;line-height:2;color:#d4d4d8}
+.st-hint{font-size:11px;color:#a1a1aa;margin-top:8px}
+</style>
 </head>
 <body class="bg-gray-50 text-gray-900 dark:bg-amoled-bg dark:text-zinc-100 min-h-screen flex flex-col items-center py-12 px-4 overflow-x-hidden">
 	<div class="w-full max-w-xl glass rounded-md shadow-2xl p-6 md:p-8 relative overflow-hidden z-10">
 		<div class="absolute -left-12 -top-12 w-40 h-40 bg-blue-500/10 rounded-full blur-3xl pointer-events-none"></div>
 		<div class="absolute -right-12 -bottom-12 w-40 h-40 bg-purple-500/10 rounded-full blur-3xl pointer-events-none"></div>
-		<div class="text-center mb-8 relative z-10">
-			<div class="inline-flex items-center justify-center p-3 bg-blue-950/60 border border-blue-500 text-blue-400 rounded-md mb-4 shadow-[0_0_15px_rgba(59,130,246,0.4)]">
-				<svg viewBox="0 0 64 64" width="44" height="44" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="display:inline-block;vertical-align:middle"><defs><linearGradient id="alg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#22d3ee"/><stop offset=".55" stop-color="#6366f1"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#alg)"/><path d="M20 47 L32 17 L44 47" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><path d="M25.5 37 H38.5" stroke="#fff" stroke-width="5" stroke-linecap="round"/><circle cx="32" cy="12.5" r="3.5" fill="#fff" opacity=".92"/></svg>
-			</div>
-			<h1 class="text-xl font-bold tracking-tight text-gray-900 dark:text-white mb-1">پنل علیرضا - وضعیت اشتراک</h1>
-			<p id="display-username" class="text-sm font-bold text-blue-500 tracking-wide font-mono mb-2"></p>
-			<p id="display-flag" class="text-2xl font-bold tracking-wide mb-3" style="display:none;"></p>
-			<div id="live-connections-badge" style="display: none !important;">
-				<span class="w-2 h-2 rounded-full bg-green-600 animate-pulse"></span>
-				<span id="live-connections-text" dir="rtl">۰ دستگاه متصل</span>
-			</div>
-		</div>
-		<div id="status-card" class="mb-6 rounded-md p-4 text-center border font-bold relative z-10 transition duration-300">
+		<div class="st-hero relative z-10">
+<div class="st-orb" id="st-orb"><div class="st-ring st-ring-v"></div><div class="st-ring st-ring-t"></div>
+<div class="st-core"><b id="st-big" dir="ltr">-</b><span id="st-big-label">مصرف شده</span></div></div>
+<p id="display-username" class="st-name" dir="ltr"></p>
+<p id="display-flag" class="text-2xl" style="display:none;"></p>
+<div class="st-legend"><span><i style="background:#22d3ee"></i>حجم باقی‌مانده</span><span><i style="background:#a855f7"></i>زمان باقی‌مانده</span></div>
+<p class="st-brand">پنل علیرضا، وضعیت اشتراک</p>
+<div id="live-connections-badge" style="display: none !important;"><span class="w-2 h-2"></span><span id="live-connections-text"></span></div>
+</div>
+<div id="status-card" class="mb-6 rounded-md p-4 text-center border font-bold relative z-10 transition duration-300">
 			<span id="status-text" class="text-sm">در حال بارگذاری وضعیت...</span>
 		</div>
-		<div class="grid grid-cols-2 gap-3 mb-8 relative z-10">
+		<div id="st-meters" class="st-meters relative z-10">
 			<div class="bg-white/40 dark:bg-zinc-900/30 border border-gray-200 dark:border-amoled-border rounded-md p-3 shadow-sm flex flex-col justify-between">
 				<div class="flex justify-between items-center mb-2">
 					<span class="text-[10px] font-semibold text-gray-600 dark:text-zinc-400 flex items-center gap-1">
@@ -9195,12 +9228,13 @@ ${ALIS_SKIN}
 				</div>
 			</div>
 		</div>
-		<div class="border-t border-gray-100 dark:border-zinc-800 pt-6 relative z-10">
+		<div id="st-servers-box" class="st-box relative z-10" style="display:none"><h2>سرورهای این اشتراک</h2><div id="st-servers" class="st-chips"></div></div>
+<div class="border-t border-gray-100 dark:border-zinc-800 pt-6 relative z-10">
 			<h2 class="text-sm font-bold mb-4 flex items-center gap-2">
 				<svg class="w-4 h-4 text-green-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"></path></svg>
 				دریافت کـانفـیگ و اشتراک‌ها
 			</h2>
-			<div class="space-y-3">
+			<div class="st-actions">
 				<button onclick="copyTextSub()" class="w-full flex justify-between items-center px-4 py-3 bg-white dark:bg-amoled-card border border-gray-200 dark:border-amoled-border hover:border-indigo-500 dark:hover:border-indigo-500 rounded-md text-xs font-medium transition shadow-sm">
 					<span class="flex items-center gap-2"><svg class="w-4 h-4 text-indigo-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1"></path></svg> کپی لینک ساب‌اسکریپشن متنی</span>
 					<span class="text-indigo-500">کپی</span>
@@ -9223,7 +9257,10 @@ ${ALIS_SKIN}
 				</button>
 			</div>
 		</div>
-		<div class="border-t border-gray-100 dark:border-zinc-800 pt-6 mt-6 relative z-10 w-full">
+		<div class="st-box relative z-10 w-full mt-6"><h2>وصل شدن در سه قدم</h2>
+<ol class="st-steps"><li>یکی از برنامه‌های پایین صفحه رو نصب کن.</li><li>لینک ساب رو کپی کن و توی برنامه اضافه‌اش کن.</li><li>اشتراک رو آپدیت کن، یه سرور رو انتخاب کن و وصل شو.</li></ol>
+<p class="st-hint">اگه اتصال گیر کرد، قطع کن و چند ثانیه بعد دوباره وصل شو.</p></div>
+<div class="border-t border-gray-100 dark:border-zinc-800 pt-6 mt-6 relative z-10 w-full">
 			<button onclick="document.getElementById('software-downloads-content').classList.toggle('hidden'); document.getElementById('software-downloads-icon').classList.toggle('rotate-180');" class="w-full flex items-center justify-between text-sm font-bold mb-4 cursor-pointer focus:outline-none">
 				<div class="flex items-center gap-2">
 					<svg class="w-4 h-4 text-pink-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path></svg>
@@ -9574,14 +9611,33 @@ const flagContainer = document.getElementById('display-flag');
 				else if (isTimeExpired) statusText.innerText = '⏳ وضعیت اشتراک: منقضی شده (پایان زمان اعتبار)';
 			} else {
 				statusCard.className = 'mb-6 rounded-md p-4 text-center border font-bold relative z-10 bg-green-600/10 border-green-600/30 text-green-600 shadow-md shadow-green-600/5';
-				statusText.innerText = '✅ وضعیت اشتراک: فعال و متصل';
+				statusText.innerText = '✅ اشتراک فعال است';
 			}
 		});
 		window.addEventListener('click', (e) => {
 			if (e.target.id === 'qr-modal') toggleQrModal(false);
 		});
 	</script>
-	${COMMON_WAVES_SCRIPT}
+	<script>
+(function(){
+ function g(i){return document.getElementById(i);}
+ var busy=false;
+ function sync(){
+  var orb=g('st-orb'), used=g('used-vol').textContent, unlimited=g('limit-vol').textContent.trim()==='نامحدود';
+  orb.style.setProperty('--v', unlimited?100:100-(parseFloat(g('volume-progress').style.width)||0));
+  orb.style.setProperty('--t', parseFloat(g('expiry-progress').style.width)||0);
+  if(g('st-big').textContent!==used) g('st-big').textContent=used;
+ }
+ new MutationObserver(sync).observe(g('st-meters'),{subtree:true,childList:true,attributes:true});
+ window.addEventListener('load',function(){
+  sync();
+  var names=(window.statusUser&&window.statusUser.inbound_names)||[];
+  names.forEach(function(n){var c=document.createElement('span');c.textContent=n;g('st-servers').appendChild(c);});
+  if(names.length) g('st-servers-box').style.display='';
+ });
+})();
+</script>
+${COMMON_WAVES_SCRIPT}
 </body>
 </html>`,
 };
