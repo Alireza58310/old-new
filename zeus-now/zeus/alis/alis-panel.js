@@ -5812,8 +5812,14 @@ ${ALIS_SKIN}
 							<div class="p-4 bg-gray-50/70 dark:bg-amoled-input/30 border border-gray-200/70 dark:border-amoled-border rounded-xl space-y-3">
 								<label class="text-xs font-black text-gray-700 dark:text-zinc-200 flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-amber-500"></span>اعتبارسنجی گواهی سرور (اختیاری)</label>
 								<div>
-									<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1"><bdi dir="ltr">Pinned Peer Cert SHA-256</bdi> <span>(هش ۶۴ رقمی hex؛ چندتا با کاما؛ فرمت AA:BB:… هم قبوله)</span></label>
-									<input type="text" id="input-pin-sha256" dir="ltr" spellcheck="false" class="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-mono font-semibold text-gray-800 dark:text-zinc-100 shadow-sm">
+									<label class="flex items-center justify-between mb-1">
+										<span class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400"><bdi dir="ltr">Pinned Peer Cert SHA-256</bdi> <span>(هش ۶۴ رقمی hex؛ چندتا با کاما؛ فرمت AA:BB:… هم قبوله)</span></span>
+										<span class="inline-flex items-center gap-1.5 shrink-0"><input type="checkbox" id="input-pin-sha256-on" checked class="w-3.5 h-3.5 rounded accent-blue-600"><span class="text-[10px] font-bold text-gray-500 dark:text-zinc-400">فعال</span></span>
+									</label>
+									<div class="flex items-center gap-1.5">
+										<input type="text" id="input-pin-sha256" dir="ltr" spellcheck="false" class="flex-1 min-w-0 px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-amoled-border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-xs font-mono font-semibold text-gray-800 dark:text-zinc-100 shadow-sm">
+										<button type="button" id="btn-pin-sha256-random" title="پر کردن تصادفی" class="shrink-0 px-2.5 py-2 bg-blue-50 dark:bg-blue-500/10 border border-blue-200 dark:border-blue-500/30 rounded-lg text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-500/20 text-xs font-black">🎲</button>
+									</div>
 								</div>
 								<div>
 									<label class="block text-[11px] font-bold text-gray-500 dark:text-zinc-400 mb-1">Verify Peer Cert By Name</label>
@@ -7096,7 +7102,7 @@ async function saveInbound(event) {
 		ech_config: (gc('input-ech-toggle') ? gv('input-ech-config') : '') || null, protocols: protocols,
 		ws_host: gv('input-ws-host') || host, ws_path: gc('input-ws-path-toggle') ? (gv('input-ws-path') || ('/' + window.alisRandHex(4))) : '',
 		sni: gv('input-sni') || host, address: gv('input-address') || host, alpn: alpnList.join(','),
-		pin_sha256: gv('input-pin-sha256'), verify_name: gv('input-verify-name'), sockopt: sock,
+		pin_sha256: (document.getElementById('input-pin-sha256-on') && !gc('input-pin-sha256-on')) ? '' : gv('input-pin-sha256'), verify_name: gv('input-verify-name'), sockopt: sock,
 		sort_order: parseInt(gv('input-sort-order'), 10) || 0, exclude_sub: gc('input-exclude-sub') ? 1 : 0,
 		dns_server: alisReadDns() || null, bypass_ir: gc('input-bypass-ir') ? 1 : 0,
 		allow_quic: gc('input-allow-quic') ? 1 : 0
@@ -7113,6 +7119,18 @@ async function saveInbound(event) {
 window.alisRandHex = function(n) { var a = new Uint8Array(n); crypto.getRandomValues(a); return Array.prototype.map.call(a, function(b) { return ('0' + b.toString(16)).slice(-2); }).join(''); };
 window.alisGenUuid = function() { if (crypto.randomUUID) return crypto.randomUUID(); var h = window.alisRandHex(16); return h.slice(0, 8) + '-' + h.slice(8, 12) + '-4' + h.slice(13, 16) + '-a' + h.slice(17, 20) + '-' + h.slice(20, 32); };
 window.alisRandPass = function(n) { var chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'; var a = new Uint8Array(n); crypto.getRandomValues(a); var o = ''; for (var i = 0; i < n; i++) o += chars.charAt(a[i] % chars.length); return o; };
+(function () {
+	var pinBtn = document.getElementById('btn-pin-sha256-random');
+	var pinInput = document.getElementById('input-pin-sha256');
+	var pinToggle = document.getElementById('input-pin-sha256-on');
+	if (pinBtn) pinBtn.addEventListener('click', function () {
+		if (pinInput) pinInput.value = window.alisRandHex(32);
+		if (pinToggle) pinToggle.checked = true;
+	});
+	var syncPinEnabled = function () { if (pinInput) pinInput.disabled = pinToggle ? !pinToggle.checked : false; };
+	if (pinToggle) pinToggle.addEventListener('change', syncPinEnabled);
+	syncPinEnabled();
+})();
 window.alisFillOne = function(which) {
 	var map = { uuid: 'um-uuid', path: 'um-path', pass: 'um-password', subid: 'um-subid' };
 	var el = document.getElementById(map[which] || 'um-password');
@@ -7320,6 +7338,7 @@ function alisFillInboundExtra(ib) {
 	if ($('input-sockopt-mark')) $('input-sockopt-mark').value = so && so.mark ? so.mark : 0;
 	toggleSockoptBox(!!so);
 	if ($('input-pin-sha256')) $('input-pin-sha256').value = ib.pin_sha256 || '';
+	if ($('input-pin-sha256-on')) $('input-pin-sha256-on').checked = (ib.pin_sha256 !== undefined) ? !!ib.pin_sha256 : true;
 	if ($('input-verify-name')) $('input-verify-name').value = ib.verify_name || '';
 	if ($('input-ech-config')) $('input-ech-config').value = ib.ech_config || '';
 	if ($('input-sort-order')) $('input-sort-order').value = ib.sort_order || 0;
