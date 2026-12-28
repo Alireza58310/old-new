@@ -718,6 +718,14 @@ function placementString(p) {
 }
 const looksLikePlacementError = (err) => /placement|region/i.test(err?.message ?? '');
 
+// error 10000 on one area almost always means the token lacks that permission
+function permissionHint(path) {
+    const need = [['/pages/', 'Account → Cloudflare Pages → Edit'], ['/pages?', 'Account → Cloudflare Pages → Edit'], ['/d1/', 'Account → D1 → Edit'],
+        ['/storage/kv/', 'Account → Workers KV Storage → Edit'], ['/r2/', 'Account → Workers R2 Storage → Edit'], ['/dns_records', 'Zone → DNS → Edit'],
+        ['/zones', 'Zone → Zone → Edit'], ['/workers/', 'Account → Workers Scripts → Edit']].find(([part]) => (path + '/').includes(part));
+    return need ? ` — توکن این مجوز را ندارد: ${need[1]}. در کلادفلر: My Profile → API Tokens → Edit توکن، این مورد را اضافه و ذخیره کن.` : '';
+}
+
 /* ------------------------ Cloudflare REST client ------------------------- */
 class CFAccount {
     constructor(token, id, email) { this.token = token; this.id = id; this.email = email; }
@@ -733,6 +741,7 @@ class CFAccount {
         if (!res.ok || data.success === false) {
             const errs = Array.isArray(data.errors) ? data.errors : [];
             const err = new Error(errs.length ? errs.map(e => `${e.message ?? JSON.stringify(e)}${e.code ? ` (code ${e.code})` : ''}`).join('; ') : `HTTP ${res.status}`);
+            if (errs[0]?.code === 10000) err.message += permissionHint(path);
             err.code = errs[0]?.code;
             err.status = res.status;
             throw err;
@@ -1701,6 +1710,7 @@ class RelayAccount {
         if (!res.ok || data.success === false) {
             const errs = Array.isArray(data.errors) ? data.errors : [];
             const err = new Error(errs.length ? errs.map(e => `${e.message ?? JSON.stringify(e)}${e.code ? ` (code ${e.code})` : ''}`).join('; ') : `HTTP ${res.status}`);
+            if (errs[0]?.code === 10000) err.message += permissionHint(path);
             err.status = res.status;
             throw err;
         }
